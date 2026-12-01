@@ -62,7 +62,8 @@ fn pniod_header(
 }
 
 /// IODReadReq record as built by rpc.py read(): block 0x0009, length field =
-/// number of bytes to read, no payload.
+/// number of bytes to read, no payload. SeqNumber 0, as the reference sends
+/// it; [`iod_read_request_seq`] takes it explicitly.
 pub fn iod_read_request(
     ar_uuid: &[u8; 16],
     api: u32,
@@ -71,9 +72,24 @@ pub fn iod_read_request(
     index: u16,
     length: u32,
 ) -> Vec<u8> {
+    iod_read_request_seq(ar_uuid, 0, api, slot, subslot, index, length)
+}
+
+/// IODReadReq record with an explicit SeqNumber. IEC 61158-6-10 counts the
+/// SeqNumber up per record service within an AR, so that a device can tell
+/// a repeated request from a new one.
+pub fn iod_read_request_seq(
+    ar_uuid: &[u8; 16],
+    seq: u16,
+    api: u32,
+    slot: u16,
+    subslot: u16,
+    index: u16,
+    length: u32,
+) -> Vec<u8> {
     pniod_header(
         IOD_READ_REQUEST_HEADER,
-        0,
+        seq,
         ar_uuid,
         api,
         slot,
@@ -85,7 +101,8 @@ pub fn iod_read_request(
 }
 
 /// IODWriteReq record as built by rpc.py write(): block 0x0008, length field =
-/// payload length, payload appended after the 64-byte header.
+/// payload length, payload appended after the 64-byte header. SeqNumber 0,
+/// as the reference sends it; [`iod_write_request_seq`] takes it explicitly.
 pub fn iod_write_request(
     ar_uuid: &[u8; 16],
     api: u32,
@@ -94,9 +111,23 @@ pub fn iod_write_request(
     index: u16,
     payload: &[u8],
 ) -> Vec<u8> {
+    iod_write_request_seq(ar_uuid, 0, api, slot, subslot, index, payload)
+}
+
+/// IODWriteReq record with an explicit SeqNumber, see
+/// [`iod_read_request_seq`].
+pub fn iod_write_request_seq(
+    ar_uuid: &[u8; 16],
+    seq: u16,
+    api: u32,
+    slot: u16,
+    subslot: u16,
+    index: u16,
+    payload: &[u8],
+) -> Vec<u8> {
     pniod_header(
         IOD_WRITE_REQUEST_HEADER,
-        0,
+        seq,
         ar_uuid,
         api,
         slot,
