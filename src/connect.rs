@@ -423,12 +423,41 @@ pub fn build_device_access_connect_request(
     cm_station_name: &[u8],
     seq: u32,
 ) -> Vec<u8> {
+    build_device_access_connect_request_with_properties(
+        object_uuid,
+        iface_uuid,
+        activity_uuid,
+        ar_uuid,
+        session_key,
+        cm_mac,
+        cm_station_name,
+        seq,
+        AR_PROPERTIES_DEVICE_ACCESS,
+    )
+}
+
+/// [`build_device_access_connect_request`] with the ARProperties given, e.g.
+/// `AR_PROPERTIES_DEVICE_ACCESS | AR_PROPERTY_REJECT_DCP_SET`. Whether a
+/// device accepts a property in an AR of this type is its own call; this
+/// only puts the bits on the wire.
+#[allow(clippy::too_many_arguments)]
+pub fn build_device_access_connect_request_with_properties(
+    object_uuid: &[u8; 16],
+    iface_uuid: &[u8; 16],
+    activity_uuid: &[u8; 16],
+    ar_uuid: &[u8; 16],
+    session_key: u16,
+    cm_mac: &[u8; 6],
+    cm_station_name: &[u8],
+    seq: u32,
+    ar_properties: u32,
+) -> Vec<u8> {
     let body = ar_block_req(
         AR_TYPE_IOSAR,
         ar_uuid,
         session_key,
         cm_mac,
-        AR_PROPERTIES_DEVICE_ACCESS,
+        ar_properties,
         cm_station_name,
     );
     rpc::rpc_request(

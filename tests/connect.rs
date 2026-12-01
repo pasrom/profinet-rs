@@ -10,8 +10,9 @@
 
 use profinet_rs::connect::{
     alarm_cr_block, apply_zero_io_exclusion, ar_block_req, build_connect_request,
+    build_device_access_connect_request, build_device_access_connect_request_with_properties,
     expected_submodule_blocks, iocr_block_req, IocrSetup, AR_PROPERTIES_DEVICE_ACCESS,
-    AR_PROPERTIES_IOCAR, AR_TYPE_IOCAR_SINGLE, AR_TYPE_IOSAR,
+    AR_PROPERTIES_IOCAR, AR_PROPERTY_REJECT_DCP_SET, AR_TYPE_IOCAR_SINGLE, AR_TYPE_IOSAR,
 };
 use profinet_rs::gsdml::{load_gsdml, DeviceSlot};
 use profinet_rs::rpc::{self, object_uuid, IFACE_UUID_DEVICE};
@@ -544,4 +545,52 @@ fn the_former_name_still_builds_the_same_blocks() {
         profinet_rs::connect::expected_submodule_block(&setup()),
         expected_submodule_blocks(&setup())
     );
+}
+
+#[test]
+fn device_access_connect_with_properties_defaults_to_the_plain_request() {
+    let object = object_uuid(0x00, 0x07, 0x0a, 0xbc);
+    let plain = build_device_access_connect_request(
+        &object,
+        &IFACE_UUID_DEVICE,
+        &activity_uuid(),
+        &ar_uuid(),
+        SESSION_KEY,
+        &CM_MAC,
+        b"tp",
+        0,
+    );
+    let same = build_device_access_connect_request_with_properties(
+        &object,
+        &IFACE_UUID_DEVICE,
+        &activity_uuid(),
+        &ar_uuid(),
+        SESSION_KEY,
+        &CM_MAC,
+        b"tp",
+        0,
+        AR_PROPERTIES_DEVICE_ACCESS,
+    );
+    assert_eq!(plain, same);
+    let locked = build_device_access_connect_request_with_properties(
+        &object,
+        &IFACE_UUID_DEVICE,
+        &activity_uuid(),
+        &ar_uuid(),
+        SESSION_KEY,
+        &CM_MAC,
+        b"tp",
+        0,
+        AR_PROPERTIES_DEVICE_ACCESS | AR_PROPERTY_REJECT_DCP_SET,
+    );
+    // RPC header 80 + NRD header 20, then the ARBlockReq up to ARProperties.
+    const AR_PROPERTIES_AT: usize = 100 + 6 + 2 + 16 + 2 + 6 + 16;
+    assert_eq!(
+        &locked[AR_PROPERTIES_AT..AR_PROPERTIES_AT + 4],
+        &[0x08, 0x00, 0x01, 0x11]
+    );
+    let diff: Vec<usize> = (0..plain.len())
+        .filter(|&i| plain[i] != locked[i])
+        .collect();
+    assert_eq!(diff, [AR_PROPERTIES_AT]);
 }
