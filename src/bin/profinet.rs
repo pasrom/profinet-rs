@@ -500,6 +500,19 @@ enum Command {
         /// declares the feature accepts such an AR. Needs --cyclic.
         #[arg(long)]
         reject_dcp_set: bool,
+        /// Request the DCP Set lock (ARProperties bit 27,
+        /// RejectDCPsetRequests) in the Device-Access AR that serve opens
+        /// first, rather than in the IO AR.
+        ///
+        /// A tester can check with it whether the device accepts or refuses
+        /// the bit in an AR of that type. A refusal ends serve before the
+        /// hello line with exit 1 and the device's PNIO status in the error
+        /// on stderr. Works with or without --cyclic. Under --cyclic the lock
+        /// lasts only while serve reads the device's slots over that AR: it
+        /// ends when the AR is released for the IO AR, which carries
+        /// --reject-dcp-set alone.
+        #[arg(long)]
+        device_access_reject_dcp_set: bool,
         /// Write a record in the parameterisation phase of the IO AR, after
         /// Connect and before PrmEnd, as SLOT:SUBSLOT:INDEX:HEX (numbers
         /// decimal or 0x hex, data as hex octets), e.g. 1:1:0x0064:0102 writes
@@ -1087,8 +1100,20 @@ fn rpc_transport(iface: &str, target: &str, timeout: Duration) -> Result<RpcConn
 /// Resolve a station by name via DCP and open a Device-Access AR for acyclic
 /// read/write, the equivalent of cli.py's `get_station_info` + `RPCCon.connect`.
 fn rpc_connect(iface: &str, target: &str, timeout: Duration) -> Result<RpcConn, String> {
+    rpc_connect_with_dcp_lock(iface, target, timeout, false)
+}
+
+/// [`rpc_connect`], with the DCP Set lock (RejectDCPsetRequests) requested
+/// in the Device-Access AR when `reject_dcp_set` is set.
+fn rpc_connect_with_dcp_lock(
+    iface: &str,
+    target: &str,
+    timeout: Duration,
+    reject_dcp_set: bool,
+) -> Result<RpcConn, String> {
     let cm_mac = pcap::get_mac(iface)?;
     let mut conn = rpc_transport(iface, target, timeout)?;
+    conn.set_device_access_reject_dcp_set(reject_dcp_set);
     conn.connect_device_access(&cm_mac, CM_STATION_NAME)
         .map_err(|e| format!("Failed to connect to {target}: {e}"))?;
     Ok(conn)
@@ -3279,12 +3304,14 @@ fn serve_rpc<T>(
 /// the input image at cycle rate and drives the output image from `set_level`
 /// / `pulse` commands bounded by `allow_mask`, with the dead-man and the
 /// commanded safe shutdown that layer has always carried.
+#[allow(clippy::too_many_arguments)]
 fn cmd_serve(
     iface: &str,
     target: &str,
     read_only: bool,
     gap_ms: u64,
     keepalive_ms: u64,
+    device_access_reject_dcp_set: bool,
     cyclic: Option<ServeCyclic<'_>>,
     timeout: Duration,
 ) -> Result<i32, String> {
@@ -3306,7 +3333,7 @@ fn cmd_serve(
     // level bit ever set, the image stays all zeros, which is the safe image.
     SAFE_TO_HARD_EXIT.store(!commanding, Ordering::SeqCst);
 
-    let conn = rpc_connect(iface, target, timeout)?;
+    let conn = rpc_connect_with_dcp_lock(iface, target, timeout, device_access_reject_dcp_set)?;
     emit(&hello_line(
         target,
         read_only,
@@ -4240,6 +4267,7 @@ fn run(cli: &Cli) -> Result<i32, String> {
             tolerate_missing_io_records,
             initial_level,
             reject_dcp_set,
+            device_access_reject_dcp_set,
             prm_write,
         } => {
             let cyclic_opts = match cyclic {
@@ -4297,6 +4325,7 @@ fn run(cli: &Cli) -> Result<i32, String> {
                 *read_only,
                 *gap_ms,
                 *keepalive_ms,
+                *device_access_reject_dcp_set,
                 cyclic_opts,
                 timeout,
             )
@@ -4480,6 +4509,31 @@ mod tests {
             } => {
                 assert!(!reject_dcp_set, "off by default");
                 assert!(prm_write.is_empty());
+            }
+            _ => panic!("serve expected"),
+        }
+    }
+
+    #[test]
+    fn serve_takes_the_device_access_dcp_lock_without_cyclic() {
+        let cli = parse(&[
+            "profinet",
+            "-i",
+            "en8",
+            "serve",
+            "dev",
+            "--device-access-reject-dcp-set",
+        ]);
+        match cli.command {
+            Command::Serve {
+                device_access_reject_dcp_set,
+                reject_dcp_set,
+                cyclic,
+                ..
+            } => {
+                assert!(device_access_reject_dcp_set);
+                assert!(!reject_dcp_set, "the IO AR's lock is a separate option");
+                assert!(!cyclic);
             }
             _ => panic!("serve expected"),
         }

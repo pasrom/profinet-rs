@@ -994,6 +994,20 @@ pub struct RpcConn {
     /// ARProperties bits added to the IO AR's (`connect`), e.g.
     /// [`crate::connect::AR_PROPERTY_REJECT_DCP_SET`].
     extra_ar_properties: u32,
+    /// ARProperties bits added to the Device-Access AR's
+    /// (`connect_device_access`), kept apart from the IO AR's so that one
+    /// connection object opening both does not carry a bit from one into
+    /// the other.
+    extra_device_access_ar_properties: u32,
+}
+
+/// Set or clear RejectDCPsetRequests in an ARProperties word.
+fn set_reject_dcp_set_bit(properties: &mut u32, on: bool) {
+    if on {
+        *properties |= crate::connect::AR_PROPERTY_REJECT_DCP_SET;
+    } else {
+        *properties &= !crate::connect::AR_PROPERTY_REJECT_DCP_SET;
+    }
 }
 
 impl RpcConn {
@@ -1075,6 +1089,7 @@ impl RpcConn {
             output_frame_id: 0,
             connected: false,
             extra_ar_properties: 0,
+            extra_device_access_ar_properties: 0,
         })
     }
 
@@ -1155,11 +1170,16 @@ impl RpcConn {
     /// Request the DCP Set lock (ARProperties.RejectDCPsetRequests) in the
     /// next IO AR [`RpcConn::connect`] opens.
     pub fn set_reject_dcp_set(&mut self, on: bool) {
-        if on {
-            self.extra_ar_properties |= crate::connect::AR_PROPERTY_REJECT_DCP_SET;
-        } else {
-            self.extra_ar_properties &= !crate::connect::AR_PROPERTY_REJECT_DCP_SET;
-        }
+        set_reject_dcp_set_bit(&mut self.extra_ar_properties, on);
+    }
+
+    /// Request the DCP Set lock (ARProperties.RejectDCPsetRequests) in the
+    /// next Device-Access AR [`RpcConn::connect_device_access`] opens. The
+    /// IO AR's bit is set apart, by [`RpcConn::set_reject_dcp_set`]. A device
+    /// may refuse the Connect for it; the refusal comes back as the error of
+    /// that call, carrying the device's PNIO status.
+    pub fn set_device_access_reject_dcp_set(&mut self, on: bool) {
+        set_reject_dcp_set_bit(&mut self.extra_device_access_ar_properties, on);
     }
 
     /// Establish a Device-Access AR for acyclic read/write only (`connect()`
@@ -1172,7 +1192,7 @@ impl RpcConn {
         cm_station_name: &[u8],
     ) -> Result<(), String> {
         let seq = self.next_seq();
-        let req = crate::connect::build_device_access_connect_request(
+        let req = crate::connect::build_device_access_connect_request_with_properties(
             &self.object_uuid,
             &rpc::IFACE_UUID_DEVICE,
             &self.activity_uuid,
@@ -1181,6 +1201,7 @@ impl RpcConn {
             cm_mac,
             cm_station_name,
             seq,
+            crate::connect::AR_PROPERTIES_DEVICE_ACCESS | self.extra_device_access_ar_properties,
         );
         let resp = self.send_receive(&req)?;
         parse_status_response(&resp.payload, resp.is_little_endian)
@@ -1924,6 +1945,81 @@ mod tests {
             0,
         );
         assert_eq!(state.lock().unwrap().sent, vec![expected]);
+    }
+
+    #[test]
+    fn connect_device_access_with_reject_dcp_set_sets_only_bit_27() {
+        let (mut conn, state) = scripted_conn();
+        queue_ok(&state, &[]);
+        let cm_mac = [0x0A; 6];
+        conn.set_device_access_reject_dcp_set(true);
+        // The IO AR's bit stays where it was: the two are set apart.
+        assert_eq!(conn.extra_ar_properties, 0);
+        conn.connect_device_access(&cm_mac, b"tp")
+            .expect("da connect");
+        let plain = crate::connect::build_device_access_connect_request(
+            &conn.object_uuid,
+            &rpc::IFACE_UUID_DEVICE,
+            &conn.activity_uuid,
+            &conn.ar_uuid,
+            conn.session_key,
+            &cm_mac,
+            b"tp",
+            0,
+        );
+        let sent = state.lock().unwrap().sent.clone();
+        assert_eq!(sent.len(), 1);
+        // Same ARBlockReq layout as the IO AR: ARProperties at 148.
+        const AR_PROPERTIES_AT: usize = 100 + 6 + 2 + 16 + 2 + 6 + 16;
+        assert_eq!(
+            &sent[0][AR_PROPERTIES_AT..AR_PROPERTIES_AT + 4],
+            &[0x08, 0x00, 0x01, 0x11],
+            "RejectDCPsetRequests (bit 27) on top of the DeviceAccess properties"
+        );
+        assert_eq!(
+            &plain[AR_PROPERTIES_AT..AR_PROPERTIES_AT + 4],
+            &[0x00, 0x00, 0x01, 0x11]
+        );
+        let diff: Vec<usize> = (0..plain.len())
+            .filter(|&i| plain[i] != sent[0][i])
+            .collect();
+        assert_eq!(diff, [AR_PROPERTIES_AT], "nothing else differs");
+
+        conn.set_device_access_reject_dcp_set(false);
+        assert_eq!(conn.extra_device_access_ar_properties, 0);
+    }
+
+    #[test]
+    fn io_ar_reject_dcp_set_does_not_reach_the_device_access_ar() {
+        let (mut conn, state) = scripted_conn();
+        queue_ok(&state, &[]);
+        let cm_mac = [0x0A; 6];
+        conn.set_reject_dcp_set(true);
+        conn.connect_device_access(&cm_mac, b"tp")
+            .expect("da connect");
+        let expected = crate::connect::build_device_access_connect_request(
+            &conn.object_uuid,
+            &rpc::IFACE_UUID_DEVICE,
+            &conn.activity_uuid,
+            &conn.ar_uuid,
+            conn.session_key,
+            &cm_mac,
+            b"tp",
+            0,
+        );
+        assert_eq!(state.lock().unwrap().sent, vec![expected]);
+    }
+
+    #[test]
+    fn connect_device_access_refused_carries_the_pnio_status() {
+        let (mut conn, state) = scripted_conn();
+        queue_status(&state, 0xDB81_0101, &[]);
+        conn.set_device_access_reject_dcp_set(true);
+        let err = conn.connect_device_access(&[0x0A; 6], b"tp").unwrap_err();
+        assert!(err.contains("Failed to connect"), "got {err}");
+        // The device's answer is the tester's result: it comes back whole.
+        assert!(err.contains(&pnio_status_str(0xDB81_0101)), "got {err}");
+        assert!(!conn.connected);
     }
 
     // --- read / write --------------------------------------------------------
