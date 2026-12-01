@@ -467,16 +467,53 @@ impl SubmoduleDiff {
     }
 }
 
-/// Walk the connect-response blocks for the ModuleDiffBlock (0x8104) and return
-/// every submodule it lists. Nesting is APIs -> modules -> submodules, each
-/// level counted by a `u16`; every read is bounded by the block's own length, so
-/// a truncated or malformed block yields what was readable instead of panicking.
-///
-/// This block is the device's answer to "what did I actually get", and ignoring
-/// it is how a controller ends up with a fully established AR that carries
-/// nothing but substitute data.
-pub fn parse_module_diff_block(response_data: &[u8]) -> Vec<SubmoduleDiff> {
-    let mut found = Vec::new();
+/// `ModuleState` of a ModuleDiffBlock entry: nothing is plugged in the slot.
+pub const MODULE_STATE_NO_MODULE: u16 = 0;
+/// `ModuleState`: a module other than the one asked for is plugged.
+pub const MODULE_STATE_WRONG_MODULE: u16 = 1;
+/// `ModuleState`: the module asked for is plugged; any difference is in its
+/// submodules.
+pub const MODULE_STATE_PROPER_MODULE: u16 = 2;
+/// `ModuleState`: a substitute stands in for the module asked for.
+pub const MODULE_STATE_SUBSTITUTE: u16 = 3;
+
+/// One module as the device reported it in the ModuleDiffBlock: the slot, the
+/// module ident really there, and the `ModuleState`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ModuleDiff {
+    pub slot: u16,
+    pub module_ident: u32,
+    pub state: u16,
+}
+
+impl ModuleDiff {
+    /// The module in the slot is the one the ExpectedSubmodule block named.
+    pub fn is_proper(self) -> bool {
+        self.state == MODULE_STATE_PROPER_MODULE
+    }
+
+    /// The `ModuleState` in words.
+    pub fn reason(self) -> String {
+        match self.state {
+            MODULE_STATE_NO_MODULE => "no module is plugged".to_string(),
+            MODULE_STATE_WRONG_MODULE => "the wrong module is plugged".to_string(),
+            MODULE_STATE_PROPER_MODULE => "the module asked for is plugged".to_string(),
+            MODULE_STATE_SUBSTITUTE => "a substitute is plugged".to_string(),
+            other => format!("ModuleState 0x{other:04X}, a value this code does not know"),
+        }
+    }
+}
+
+/// Walk the ModuleDiffBlock (0x8104) in the connect-response blocks, calling
+/// `on_module` for every module and `on_submodule` for every submodule it
+/// lists. Nesting is APIs -> modules -> submodules, each level counted by a
+/// `u16`; every read is bounded by the block's own length, so a truncated or
+/// malformed block yields what was readable instead of panicking.
+fn walk_module_diff_block(
+    response_data: &[u8],
+    mut on_module: impl FnMut(ModuleDiff),
+    mut on_submodule: impl FnMut(SubmoduleDiff),
+) {
     let mut offset = 0usize;
     while offset + 6 <= response_data.len() {
         let block_type = rd_u16(response_data, offset, false);
@@ -499,6 +536,11 @@ pub fn parse_module_diff_block(response_data: &[u8]) -> Vec<SubmoduleDiff> {
                             break;
                         }
                         let slot = rd_u16(response_data, p, false);
+                        on_module(ModuleDiff {
+                            slot,
+                            module_ident: rd_u32(response_data, p + 2, false),
+                            state: rd_u16(response_data, p + 6, false),
+                        });
                         p += 8; // slot ++ module ident ++ module state
                         let submodules = rd_u16(response_data, p, false);
                         p += 2;
@@ -506,7 +548,7 @@ pub fn parse_module_diff_block(response_data: &[u8]) -> Vec<SubmoduleDiff> {
                             if p + 8 > end {
                                 break;
                             }
-                            found.push(SubmoduleDiff {
+                            on_submodule(SubmoduleDiff {
                                 slot,
                                 subslot: rd_u16(response_data, p, false),
                                 submodule_ident: rd_u32(response_data, p + 2, false),
@@ -520,6 +562,24 @@ pub fn parse_module_diff_block(response_data: &[u8]) -> Vec<SubmoduleDiff> {
         }
         offset += 4 + block_length;
     }
+}
+
+/// Every submodule the ModuleDiffBlock of a connect response lists.
+///
+/// This block is the device's answer to "what did I actually get", and ignoring
+/// it is how a controller ends up with a fully established AR that carries
+/// nothing but substitute data.
+pub fn parse_module_diff_block(response_data: &[u8]) -> Vec<SubmoduleDiff> {
+    let mut found = Vec::new();
+    walk_module_diff_block(response_data, |_| {}, |d| found.push(d));
+    found
+}
+
+/// Every module the ModuleDiffBlock of a connect response lists, with the
+/// module ident the device really has in the slot and its `ModuleState`.
+pub fn parse_module_diff_modules(response_data: &[u8]) -> Vec<ModuleDiff> {
+    let mut found = Vec::new();
+    walk_module_diff_block(response_data, |m| found.push(m), |_| {});
     found
 }
 
@@ -999,6 +1059,9 @@ pub struct RpcConn {
     /// connection object opening both does not carry a bit from one into
     /// the other.
     extra_device_access_ar_properties: u32,
+    /// The modules the ModuleDiffBlock of the last accepted IO AR Connect
+    /// listed, empty when it carried none.
+    pub module_diffs: Vec<ModuleDiff>,
 }
 
 /// Set or clear RejectDCPsetRequests in an ARProperties word.
@@ -1090,6 +1153,7 @@ impl RpcConn {
             connected: false,
             extra_ar_properties: 0,
             extra_device_access_ar_properties: 0,
+            module_diffs: Vec::new(),
         })
     }
 
@@ -1159,6 +1223,9 @@ impl RpcConn {
         let resp = self.send_receive(&req)?;
         let result = parse_connect_response(&resp.payload, resp.is_little_endian)
             .map_err(|e| format!("Failed to connect: {e}"))?;
+        self.module_diffs = parse_nrd(&resp.payload, resp.is_little_endian)
+            .map(|nrd| parse_module_diff_modules(&nrd.payload))
+            .unwrap_or_default();
         self.input_frame_id = result.input_frame_id;
         self.output_frame_id = result.output_frame_id;
         self.connected = true;
@@ -2638,6 +2705,77 @@ mod tests {
         block.extend_from_slice(&(body.len() as u16).to_be_bytes());
         block.extend_from_slice(&body);
         block
+    }
+
+    /// A ModuleDiffBlock with one module per (slot, module ident, state)
+    /// and no submodules.
+    fn module_only_diff_block(modules: &[(u16, u32, u16)]) -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&1u16.to_be_bytes()); // version high/low
+        body.extend_from_slice(&1u16.to_be_bytes()); // one API
+        body.extend_from_slice(&0u32.to_be_bytes()); // API number
+        body.extend_from_slice(&(modules.len() as u16).to_be_bytes());
+        for (slot, ident, state) in modules {
+            body.extend_from_slice(&slot.to_be_bytes());
+            body.extend_from_slice(&ident.to_be_bytes());
+            body.extend_from_slice(&state.to_be_bytes());
+            body.extend_from_slice(&0u16.to_be_bytes()); // no submodules
+        }
+        let mut block = Vec::new();
+        block.extend_from_slice(&MODULE_DIFF_BLOCK.to_be_bytes());
+        block.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        block.extend_from_slice(&body);
+        block
+    }
+
+    #[test]
+    fn module_diff_modules_carry_ident_and_state() {
+        let block = module_only_diff_block(&[
+            (0, 0x0000_0D01, MODULE_STATE_WRONG_MODULE),
+            (3, 0x0000_0042, MODULE_STATE_PROPER_MODULE),
+        ]);
+        let modules = parse_module_diff_modules(&block);
+        assert_eq!(
+            modules,
+            vec![
+                ModuleDiff {
+                    slot: 0,
+                    module_ident: 0x0D01,
+                    state: MODULE_STATE_WRONG_MODULE
+                },
+                ModuleDiff {
+                    slot: 3,
+                    module_ident: 0x42,
+                    state: MODULE_STATE_PROPER_MODULE
+                },
+            ]
+        );
+        assert!(!modules[0].is_proper() && modules[1].is_proper());
+        assert_eq!(modules[0].reason(), "the wrong module is plugged");
+        // Module-only entries list no submodule, so nothing is withheld.
+        assert!(parse_module_diff_block(&block).is_empty());
+    }
+
+    #[test]
+    fn connect_keeps_the_module_diffs_of_the_response() {
+        let (mut conn, state) = scripted_conn();
+        let body = [
+            iocr_block_res(1, 0xC001),
+            iocr_block_res(2, 0xC000),
+            module_only_diff_block(&[(0, 0x0000_0D01, MODULE_STATE_SUBSTITUTE)]),
+        ]
+        .concat();
+        queue_ok(&state, &body);
+        conn.connect(&[0x0A; 6], b"tp", &sample_setup())
+            .expect("connect");
+        assert_eq!(
+            conn.module_diffs,
+            vec![ModuleDiff {
+                slot: 0,
+                module_ident: 0x0D01,
+                state: MODULE_STATE_SUBSTITUTE
+            }]
+        );
     }
 
     /// The whole point of reading this block: an AR can be established in full

@@ -87,6 +87,44 @@ pub fn apply_zero_io_exclusion(slots: Vec<IoSlot>, exclude: bool) -> Vec<IoSlot>
         .collect()
 }
 
+/// The slot list with slot 0, the device access point, declared under the
+/// ModuleIdentNumber `dap_ident` instead of the one it was built with. `None`
+/// keeps the list as it is, which is the default everywhere.
+///
+/// A device can offer more than one DAP and take whichever the Connect names
+/// for slot 0. The slot list built from a device's RealIdentificationData
+/// names the DAP it is running with; this lets the caller name another one in
+/// the ExpectedSubmodule block. Only the module ident changes: the submodules
+/// of slot 0, their idents and their data lengths stay as built; a device
+/// whose other DAP has different submodules can report them in the
+/// ModuleDiffBlock of its Connect response.
+///
+/// Like [`apply_zero_io_exclusion`], call this once on the list that feeds
+/// the Connect blocks, after that exclusion. A list without slot 0, which
+/// the exclusion makes of a DAP whose submodules carry no IO data, is an
+/// error: the ident would go nowhere and the Connect declare no DAP at all.
+pub fn apply_dap_ident(slots: Vec<IoSlot>, dap_ident: Option<u32>) -> Result<Vec<IoSlot>, String> {
+    let Some(ident) = dap_ident else {
+        return Ok(slots);
+    };
+    if !slots.iter().any(|s| s.slot == 0) {
+        return Err(format!(
+            "DAP module ident 0x{ident:08X} has no slot 0 to go to: the slot list \
+             declares no submodule there"
+        ));
+    }
+    Ok(slots
+        .into_iter()
+        .map(|s| match s.slot {
+            0 => IoSlot {
+                module_ident: ident,
+                ..s
+            },
+            _ => s,
+        })
+        .collect())
+}
+
 /// PNBlockHeader: block_type ++ block_length ++ version 1.0.
 fn block_header(out: &mut Vec<u8>, block_type: u16, block_length: u16) {
     out.extend_from_slice(&block_type.to_be_bytes());
