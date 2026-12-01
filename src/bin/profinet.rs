@@ -23,11 +23,13 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
+use profinet_rs::alarm_listener::{AlarmEndpoint, AlarmListener};
+use profinet_rs::alarms::AlarmNotification;
 use profinet_rs::capture_check;
-use profinet_rs::connect::{apply_zero_io_exclusion, IocrSetup};
+use profinet_rs::connect::{apply_zero_io_exclusion, IocrSetup, CONTROLLER_ALARM_REF};
 use profinet_rs::cyclic::{CyclicController, CyclicState};
 use profinet_rs::dcp;
-use profinet_rs::gsdml::load_gsdml;
+use profinet_rs::gsdml::{load_gsdml, IoSlot};
 use profinet_rs::im;
 use profinet_rs::pcap::{self, RawSocket};
 use profinet_rs::rt::{build_iocr_configs, is_rt_class_1_frame_id, IOXS_DATA_STATE_GOOD};
@@ -463,15 +465,103 @@ enum Command {
         #[arg(long, default_value_t = 0, value_parser = parse_u8_maybe_hex)]
         allow_mask: u8,
         /// Confirm the device is on a bench with no other IO-controller
-        /// attached. Required together with a non-zero --allow-mask: driving
-        /// outputs means displacing whatever controller held the AR.
+        /// attached. Required together with a non-zero --allow-mask or
+        /// --prm-write: driving outputs or writing parameterisation records
+        /// means displacing whatever controller held the AR.
         #[arg(long)]
         i_am_on_the_bench: bool,
+        /// Go on when the device does not provide the records 0x8028 (input
+        /// image) or 0x8029 (output image): it answers them with an empty
+        /// record or the PNIO status "invalid index" or "feature not
+        /// supported". Any other refusal still stops.
+        ///
+        /// The GSDML input length is then taken unverified, and a commanding
+        /// session takes the AR over without having seen the output state.
+        /// Each is reported as a warning line. Bench only; a transport failure
+        /// or an unparseable record still stops. Needs --cyclic.
+        ///
+        /// Without 0x8029 the safe output image cannot be read back either, so
+        /// the session ends with an unverified safe shutdown (an alarm line and
+        /// exit 1) however it stops.
+        #[arg(long)]
+        tolerate_missing_io_records: bool,
+        /// Level bits driven from the very first output frame of the AR, as a
+        /// byte mask (decimal or 0x hex). Must lie inside --allow-mask.
+        ///
+        /// Default 0, the safe image. A device that only reacts to changes
+        /// sees these bits in its first image, as after a controller restart
+        /// with a bit still set; the bits are held like set_level, so the
+        /// dead-man applies. Needs --cyclic.
+        #[arg(long, default_value_t = 0, value_parser = parse_u8_maybe_hex)]
+        initial_level: u8,
+        /// Request the DCP Set lock in the IO AR (ARProperties bit 27,
+        /// RejectDCPsetRequests, IEC 61158-6-10): while the AR exists the
+        /// device refuses every DCP Set except Signal. Only a device that
+        /// declares the feature accepts such an AR. Needs --cyclic.
+        #[arg(long)]
+        reject_dcp_set: bool,
+        /// Write a record in the parameterisation phase of the IO AR, after
+        /// Connect and before PrmEnd, as SLOT:SUBSLOT:INDEX:HEX (numbers
+        /// decimal or 0x hex, data as hex octets), e.g. 1:1:0x0064:0102 writes
+        /// the octets 01 02 to the manufacturer-specific record 0x0064 of slot
+        /// 1 subslot 1. Repeatable, written in order; a refused write ends the
+        /// session. Needs --cyclic and --i-am-on-the-bench; refused with
+        /// --read-only.
+        #[arg(long, value_parser = parse_prm_write)]
+        prm_write: Vec<PrmWrite>,
         /// Seconds to hold the AR in cyclic mode (0 = until stdin EOF, a quit
         /// command, or Ctrl+C).
         #[arg(long, default_value_t = 0)]
         seconds: u64,
     },
+}
+
+/// One `--prm-write` record: written after Connect, before PrmEnd.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PrmWrite {
+    slot: u16,
+    subslot: u16,
+    index: u16,
+    data: Vec<u8>,
+}
+
+/// Parse SLOT:SUBSLOT:INDEX:HEX (numbers decimal or 0x hex, data hex octets).
+fn parse_prm_write(s: &str) -> Result<PrmWrite, String> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 4 {
+        return Err(format!("expected SLOT:SUBSLOT:INDEX:HEX, got {s:?}"));
+    }
+    // `from_str_radix` and `parse` take a leading `+`, and slicing the data by
+    // byte index panics inside a multi-byte character, so every field is
+    // checked for plain ASCII digits first.
+    let num = |p: &str, what: &str| -> Result<u16, String> {
+        let bad = || format!("bad {what} {p:?}");
+        if let Some(h) = p.strip_prefix("0x").or_else(|| p.strip_prefix("0X")) {
+            if h.is_empty() || !h.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(bad());
+            }
+            u16::from_str_radix(h, 16).map_err(|_| bad())
+        } else {
+            if p.is_empty() || !p.bytes().all(|b| b.is_ascii_digit()) {
+                return Err(bad());
+            }
+            p.parse::<u16>().map_err(|_| bad())
+        }
+    };
+    let hex = parts[3];
+    if hex.is_empty() || !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return Err(format!(
+            "record data must be an even number of hex digits, got {hex:?}"
+        ));
+    }
+    let data = parse_hex(hex)?;
+    Ok(PrmWrite {
+        slot: num(parts[0], "slot")?,
+        subslot: num(parts[1], "subslot")?,
+        index: num(parts[2], "index")?,
+        data,
+    })
 }
 
 /// Shared args for the read-inm0..3 commands (argparse defaults: slot 0,
@@ -1134,6 +1224,41 @@ fn print_im3(im3: im::InM3) {
 // Cyclic command (connect + cyclic + monitor), port of cli.py cmd_cyclic
 // ---------------------------------------------------------------------------
 
+/// Why alarms go unacknowledged on an AR whose Connect response carried no
+/// AlarmCRBlockRes.
+const NO_ALARM_CR: &str = "no AlarmCRBlockRes in the connect response: alarms are not acknowledged";
+
+/// Start acknowledging the device's alarms on the IO AR, calling `on_alarm`
+/// from the listener thread for each one.
+///
+/// A device repeats an alarm until it is transport-acknowledged and then
+/// confirmed with an AlarmAck, and aborts the AR when that never happens.
+/// Callers start this before PrmEnd, since a device may raise alarms as soon
+/// as the AR is in data.
+fn start_alarm_listener(
+    iface: &str,
+    cm_mac: [u8; 6],
+    device_mac: [u8; 6],
+    device_ref: u16,
+    on_alarm: impl Fn(&AlarmNotification) + Send + 'static,
+) -> Result<AlarmListener, String> {
+    let mut listener = AlarmListener::new(
+        AlarmEndpoint {
+            interface: iface.to_string(),
+            controller_ref: CONTROLLER_ALARM_REF,
+            device_ref,
+            device_mac,
+            ..AlarmEndpoint::default()
+        },
+        Some(cm_mac),
+    );
+    listener.add_callback(on_alarm);
+    listener
+        .start()
+        .map_err(|e| format!("alarm listener: {e}"))?;
+    Ok(listener)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_cyclic(
     iface: &str,
@@ -1275,6 +1400,31 @@ fn cmd_cyclic(
         }
     });
     cyclic.start()?;
+
+    let _alarms = match result.device_alarm_ref {
+        Some(device_ref) => {
+            match start_alarm_listener(iface, cm_mac, dev.mac, device_ref, |alarm| {
+                println!(
+                    "  alarm: {} slot {}/{} seq {}",
+                    alarm.alarm_type_name(),
+                    alarm.slot_number,
+                    alarm.subslot_number,
+                    alarm.alarm_sequence_number
+                );
+            }) {
+                Ok(listener) => Some(listener),
+                Err(e) => {
+                    cyclic.stop();
+                    conn.release();
+                    return Err(e);
+                }
+            }
+        }
+        None => {
+            println!("  {NO_ALARM_CR}");
+            None
+        }
+    };
 
     // Step 6: parameter phase and ApplicationReady, with output already
     // flowing.
@@ -1550,6 +1700,104 @@ fn output_substitute_active(record: &[u8]) -> bool {
     record.len() >= 8 && be_u16(record, 6) != 0
 }
 
+/// PNIORW ErrorCode1 values (IEC 61158-6-10, ErrorDecode 0x80) that say a
+/// record does not exist on the device: 0xA9 "application: feature not
+/// supported" and 0xB0 "access: invalid index".
+const PNIORW_RECORD_ABSENT: [u8; 2] = [0xA9, 0xB0];
+
+/// What a record the device does not implement means under
+/// `--tolerate-missing-io-records`: an empty record, or a read answered with
+/// one of the [`PNIORW_RECORD_ABSENT`] codes. Everything else stays an error
+/// whatever the flag says: a transport failure, a malformed answer, BUSY,
+/// access denied, a state conflict and an invalid slot or subslot (a wrong
+/// submodule address is a mistake to report, not a record to skip).
+fn io_record_not_provided(read: &Result<Vec<u8>, String>) -> bool {
+    match read {
+        Ok(d) => d.is_empty(),
+        Err(e) => pnio_status_of(e)
+            .and_then(|hex| u32::from_str_radix(&hex, 16).ok())
+            .is_some_and(|status| {
+                let [code, decode, code1, _] = status.to_be_bytes();
+                code == 0xDE && decode == 0x80 && PNIORW_RECORD_ABSENT.contains(&code1)
+            }),
+    }
+}
+
+/// How a record the device does not provide was answered, for the warning
+/// line: the read error, or that the record came back empty.
+fn not_provided_reason(read: &Result<Vec<u8>, String>) -> String {
+    match read {
+        Ok(_) => "empty record".to_string(),
+        Err(e) => e.clone(),
+    }
+}
+
+/// The input length the GSDML pre-flight compares against `declared`.
+/// `Ok((actual, true))` means the device did not provide the 0x8028 record and
+/// the tolerance took the GSDML's length instead, so nothing was verified.
+fn preflight_input_length(
+    read: Result<Vec<u8>, String>,
+    declared: usize,
+    tolerate_missing: bool,
+) -> Result<(usize, bool), String> {
+    if tolerate_missing && io_record_not_provided(&read) {
+        return Ok((declared, true));
+    }
+    let record = read
+        .map_err(|e| format!("could not read the input image (0x8028) to verify the GSDML: {e}"))?;
+    parse_input_data_length(&record)
+        .map(|actual| (actual, false))
+        .ok_or_else(|| "could not parse the input image record (0x8028)".to_string())
+}
+
+/// The takeover gate's verdict on a 0x8029 probe: `(take_over, tolerated)`.
+/// Without the tolerance only a readable safe image lets the takeover go on.
+/// With it, a device that does not provide the record at all is taken over
+/// too, and `tolerated` says the output state was not seen.
+fn ownership_probe_verdict(
+    probe: &Result<Vec<u8>, String>,
+    tolerate_missing: bool,
+) -> (bool, bool) {
+    if let Ok(d) = probe {
+        if parse_output_control_byte(d).is_some_and(|b| b == SAFE_OUTPUT_BYTE) {
+            return (true, false);
+        }
+    }
+    if tolerate_missing && io_record_not_provided(probe) {
+        return (true, true);
+    }
+    (false, false)
+}
+
+/// The submodule that carries the output image: the first one with output
+/// data. Without one, a session that commands is refused, since a level would
+/// be reported and held by the dead-man while no frame carries it; one that
+/// only watches falls back to `fallback`.
+fn output_submodule(
+    io_slots: &[IoSlot],
+    fallback: (u16, u16),
+    commanding: bool,
+) -> Result<(u16, u16), String> {
+    match io_slots.iter().find(|s| s.output_length > 0) {
+        Some(s) => Ok((s.slot, s.subslot)),
+        None if commanding => {
+            Err("refusing to drive outputs: no submodule has output data".to_string())
+        }
+        None => Ok(fallback),
+    }
+}
+
+/// `--initial-level` is driven from the first output frame, before any
+/// command arrives, so it is held to the same bound as every command.
+fn check_initial_level(initial_level: u8, allow_mask: u8) -> Result<(), String> {
+    if initial_level & !allow_mask != 0 {
+        return Err(format!(
+            "--initial-level 0x{initial_level:02x} has bits outside --allow-mask (0x{allow_mask:02x})"
+        ));
+    }
+    Ok(())
+}
+
 fn be_u16(d: &[u8], off: usize) -> u16 {
     u16::from_be_bytes([d[off], d[off + 1]])
 }
@@ -1603,6 +1851,7 @@ enum Tag {
     CyclicStarted,
     Data,
     Deadman,
+    DeviceAlarm,
     Devices,
     Error,
     Hello,
@@ -2261,6 +2510,47 @@ fn input_status_line(host_us: u128, slot: u16, subslot: u16, iops: u8) -> String
     })
 }
 
+/// `{"type":"device_alarm",..}` — the device raised an alarm on the IO AR;
+/// the listener acknowledges it. Distinct from `alarm`, which is this
+/// process's own report of an unverified safe shutdown.
+#[derive(Serialize)]
+struct DeviceAlarm<'a> {
+    #[serde(rename = "type")]
+    tag: Tag,
+    host_us: u128,
+    alarm_type: u16,
+    name: &'a str,
+    high_priority: bool,
+    api: u32,
+    slot: u16,
+    subslot: u16,
+    seq: u16,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn device_alarm_line(
+    host_us: u128,
+    alarm_type: u16,
+    name: &str,
+    high_priority: bool,
+    api: u32,
+    slot: u16,
+    subslot: u16,
+    seq: u16,
+) -> String {
+    json_line(&DeviceAlarm {
+        tag: Tag::DeviceAlarm,
+        host_us,
+        alarm_type,
+        name,
+        high_priority,
+        api,
+        slot,
+        subslot,
+        seq,
+    })
+}
+
 /// `{"type":"control_active",..}` — commanding is possible and this is what it
 /// may drive. Goes out even with an all-zero mask: that is how a consumer
 /// learns nothing has been armed.
@@ -2479,6 +2769,10 @@ fn start_cyclic_tier(
     watchdog_factor: u16,
     exclude_zero_io_submodules: bool,
     require_safe_output: bool,
+    tolerate_missing_io_records: bool,
+    initial_level: u8,
+    reject_dcp_set: bool,
+    prm_writes: &[PrmWrite],
     timeout: Duration,
 ) -> Result<CyclicTier, String> {
     validate_cycle_ms(cycle_ms)?;
@@ -2508,10 +2802,19 @@ fn start_cyclic_tier(
                 "GSDML {gsdml_path} describes no submodule at slot {in_slot} subslot {in_subslot}"
             )
         })?;
-    let record = paced_read(&mut conn, 0x8028, in_slot, in_subslot, 128)
-        .map_err(|e| format!("could not read the input image (0x8028) to verify the GSDML: {e}"))?;
-    let actual = parse_input_data_length(&record)
-        .ok_or_else(|| "could not parse the input image record (0x8028)".to_string())?;
+    let read = paced_read(&mut conn, 0x8028, in_slot, in_subslot, 128);
+    let read_reason = not_provided_reason(&read);
+    let (actual, preflight_skipped) =
+        preflight_input_length(read, declared, tolerate_missing_io_records)?;
+    if preflight_skipped {
+        emit(&warning_line(
+            "input_record_not_provided",
+            &format!(
+                "the device does not provide record 0x8028 ({read_reason}); the GSDML input \
+                 length ({declared} bytes) is taken unverified"
+            ),
+        ));
+    }
     if declared != actual {
         conn.release();
         return Err(format!(
@@ -2523,11 +2826,15 @@ fn start_cyclic_tier(
 
     // The submodule that carries the output image, taken from the device+GSDML
     // rather than assumed: the caller drives this one, and nothing else.
-    let (out_slot, out_subslot) = io_slots
-        .iter()
-        .find(|s| s.output_length > 0)
-        .map(|s| (s.slot, s.subslot))
-        .unwrap_or((in_slot, in_subslot));
+    let (out_slot, out_subslot) =
+        match output_submodule(&io_slots, (in_slot, in_subslot), require_safe_output) {
+            Ok(at) => at,
+            Err(e) => {
+                conn.release();
+                emit(&refused_setup_line("no output submodule"));
+                return Err(format!("GSDML {gsdml_path}: {e}"));
+            }
+        };
 
     // GATE (only when this process intends to command): refuse the takeover
     // unless the device's current output image is already the safe image. A
@@ -2538,16 +2845,22 @@ fn start_cyclic_tier(
     // under them would cut that command short at an arbitrary point.
     if require_safe_output {
         let probe = conn.read_raw(0x8029, out_slot, out_subslot, 128);
-        let output_is_safe = match &probe {
-            Ok(d) => {
-                emit(&current_output_line(d.len(), &hex_encode(d)));
-                parse_output_control_byte(d).is_some_and(|b| b == SAFE_OUTPUT_BYTE)
-            }
-            Err(e) => {
-                emit_read_error("current_output", e);
-                false
-            }
-        };
+        match &probe {
+            Ok(d) => emit(&current_output_line(d.len(), &hex_encode(d))),
+            Err(e) => emit_read_error("current_output", e),
+        }
+        let (output_is_safe, tolerated) =
+            ownership_probe_verdict(&probe, tolerate_missing_io_records);
+        if tolerated {
+            emit(&warning_line(
+                "output_record_not_provided",
+                &format!(
+                    "the device does not provide record 0x8029 ({}); taking over with the \
+                     output state unseen",
+                    not_provided_reason(&probe)
+                ),
+            ));
+        }
         if !output_is_safe {
             conn.release();
             emit(&refused_setup_line(
@@ -2587,6 +2900,7 @@ fn start_cyclic_tier(
         dev.vendor_id,
         RPC_TIMEOUT,
     )?;
+    conn.set_reject_dcp_set(reject_dcp_set);
     let result = conn.connect(&cm_mac, CM_STATION_NAME, &setup)?;
     if !result.has_cyclic {
         conn.release();
@@ -2599,6 +2913,35 @@ fn start_cyclic_tier(
              transmitting on it would be silently discarded",
             result.output_frame_id
         ));
+    }
+    // Parameterisation-phase records: after Connect, before PrmEnd. The AR is
+    // released on any failure (release is idempotent).
+    let records: Vec<(u16, u16, u16, &[u8])> = prm_writes
+        .iter()
+        .map(|w| (w.index, w.slot, w.subslot, w.data.as_slice()))
+        .collect();
+    // Paced and retried on BUSY like every other acyclic request here: the
+    // writes follow Connect and each other closely.
+    let mut last = Instant::now();
+    let written = conn.write_prm_records_with(&records, |c, idx, slot, subslot, data| {
+        serve_rpc(&mut last, ACYCLIC_READ_GAP, || {
+            c.write(idx, slot, subslot, data)
+        })
+    });
+    if let Err((at, e)) = written {
+        conn.release();
+        let outcome = if is_transport_failure(&e) {
+            "failed"
+        } else {
+            "refused"
+        };
+        return Err(match at.and_then(|i| prm_writes.get(i)) {
+            Some(w) => format!(
+                "--prm-write {}:0x{:04x}:0x{:04x} {outcome}: {e}",
+                w.slot, w.subslot, w.index
+            ),
+            None => format!("--prm-write {outcome}: {e}"),
+        });
     }
     let (input_iocr, output_iocr) = build_iocr_configs(
         &io_slots,
@@ -2613,6 +2956,15 @@ fn start_cyclic_tier(
     // path — a commanded safe shutdown, but also a panic-unwind Drop — forces
     // 0x00 into the frame buffer before STOP frames go out.
     cyclic.set_safe_output(out_slot, out_subslot, &[SAFE_OUTPUT_BYTE]);
+    // The first frame carries `initial_level`: start() swaps the buffered
+    // image into the send buffer. The safe image above still governs every
+    // stop path.
+    if initial_level != SAFE_OUTPUT_BYTE {
+        if let Err(e) = cyclic.set_output_data(out_slot, out_subslot, &[initial_level]) {
+            conn.release();
+            return Err(format!("could not buffer --initial-level: {e}"));
+        }
+    }
     cyclic.on_input(|slot, subslot, data| {
         emit(&cyclic_line(
             slot,
@@ -2639,6 +2991,34 @@ fn start_cyclic_tier(
         ));
     });
     cyclic.start()?;
+    let alarms = match result.device_alarm_ref {
+        Some(device_ref) => {
+            let listener = start_alarm_listener(iface, cm_mac, dev.mac, device_ref, |alarm| {
+                emit(&device_alarm_line(
+                    host_unix_us(),
+                    alarm.alarm_type,
+                    &alarm.alarm_type_name(),
+                    alarm.is_high_priority(),
+                    alarm.api,
+                    alarm.slot_number,
+                    alarm.subslot_number,
+                    alarm.alarm_sequence_number,
+                ));
+            });
+            match listener {
+                Ok(l) => Some(l),
+                Err(e) => {
+                    cyclic.stop();
+                    conn.release();
+                    return Err(e);
+                }
+            }
+        }
+        None => {
+            emit(&warning_line("alarms_not_acknowledged", NO_ALARM_CR));
+            None
+        }
+    };
     // PrmEnd only after RT output is flowing: some devices start their input
     // provider only once they see valid controller frames.
     if let Err(e) = conn
@@ -2660,17 +3040,20 @@ fn start_cyclic_tier(
     Ok(CyclicTier {
         conn,
         cyclic,
+        alarms,
         out_slot,
         out_subslot,
     })
 }
 
 /// A running cyclic tier: the rebound acyclic connection on the IO AR, the
-/// controller driving the frames, and the submodule that carries the output
-/// image.
+/// controller driving the frames, the listener acknowledging the device's
+/// alarms (none when the device set up no alarm CR), and the submodule that
+/// carries the output image.
 struct CyclicTier {
     conn: RpcConn,
     cyclic: CyclicController,
+    alarms: Option<AlarmListener>,
     out_slot: u16,
     out_subslot: u16,
 }
@@ -2863,6 +3246,10 @@ struct ServeCyclic<'a> {
     exclude_zero_io_submodules: bool,
     allow_mask: u8,
     seconds: u64,
+    tolerate_missing_io_records: bool,
+    initial_level: u8,
+    reject_dcp_set: bool,
+    prm_writes: Vec<PrmWrite>,
 }
 
 /// Issue one acyclic request under the caller's pacing, retrying only BUSY.
@@ -2909,6 +3296,11 @@ fn cmd_serve(
         _ => 0,
     };
     let commanding = allow_mask != 0;
+    // Held to the effective mask, so --read-only refuses it as well.
+    let initial_level = cyclic
+        .as_ref()
+        .map_or(SAFE_OUTPUT_BYTE, |c| c.initial_level);
+    check_initial_level(initial_level, allow_mask)?;
     install_shutdown_handler()?;
     // A hard exit is safe unless we are driving the output image: with no
     // level bit ever set, the image stays all zeros, which is the safe image.
@@ -2927,6 +3319,9 @@ fn cmd_serve(
     // dropping it stops the frames. `conn` is rebound onto the IO AR in that
     // case, so acyclic requests keep working over the same AR.
     let mut cyclic_ctl: Option<CyclicController> = None;
+    // Held for the life of the session: dropping it stops acknowledging
+    // alarms, and the device then aborts the AR on its next one.
+    let mut _alarm_listener: Option<AlarmListener> = None;
     let (mut out_slot, mut out_subslot) = (0u16, 0u16);
     let mut conn = match &cyclic {
         Some(c) => {
@@ -2946,9 +3341,14 @@ fn cmd_serve(
                 c.watchdog_factor,
                 c.exclude_zero_io_submodules,
                 commanding,
+                c.tolerate_missing_io_records,
+                initial_level,
+                c.reject_dcp_set,
+                &c.prm_writes,
                 timeout,
             )?;
             cyclic_ctl = Some(tier.cyclic);
+            _alarm_listener = tier.alarms;
             out_slot = tier.out_slot;
             out_subslot = tier.out_subslot;
             tier.conn
@@ -2983,8 +3383,11 @@ fn cmd_serve(
         0 => Duration::from_millis(100),
         ms => Duration::from_millis(ms as u64),
     };
-    let mut state = ControlState::default();
-    let mut driven_byte = SAFE_OUTPUT_BYTE;
+    let mut state = ControlState {
+        level: initial_level,
+        ..ControlState::default()
+    };
+    let mut driven_byte = initial_level;
     let mut last_activity = Instant::now();
     let mut last_status = Instant::now();
     let mut last_tick = Instant::now();
@@ -2995,7 +3398,7 @@ fn cmd_serve(
         // With an all-zero allow mask this still goes out: it is how a
         // consumer learns that commanding is possible in principle but that
         // nothing has been armed.
-        emit(&control_active_line(SAFE_OUTPUT_BYTE, allow_mask));
+        emit(&control_active_line(initial_level, allow_mask));
     }
 
     let stop = 'run: loop {
@@ -3641,6 +4044,60 @@ fn safe_shutdown(
     verified
 }
 
+/// The `serve` options that only mean something for the AR `--cyclic` opens.
+struct CyclicOnlyFlags {
+    allow_mask: u8,
+    tolerate_missing_io_records: bool,
+    initial_level: u8,
+    reject_dcp_set: bool,
+    prm_writes: usize,
+    exclude_zero_io_submodules: bool,
+}
+
+/// Why `serve` without `--cyclic` refuses the given options, or `None`.
+///
+/// Refuse rather than ignore: a caller that passed --allow-mask believes it
+/// armed those bits, and silently serving acyclic only would leave that belief
+/// standing. The other options are refused for the same reason: each only
+/// means something for the AR that --cyclic opens.
+fn refused_without_cyclic(f: &CyclicOnlyFlags) -> Option<String> {
+    let why = if f.allow_mask != 0 {
+        "--allow-mask only applies to the output image, which needs --cyclic"
+    } else if f.tolerate_missing_io_records || f.initial_level != 0 {
+        "--tolerate-missing-io-records and --initial-level only apply to the cyclic AR, \
+         which needs --cyclic"
+    } else if f.reject_dcp_set || f.prm_writes > 0 {
+        "--reject-dcp-set and --prm-write only apply to the IO AR, which needs --cyclic"
+    } else if f.exclude_zero_io_submodules {
+        "--exclude-zero-io-submodules only applies to the cyclic AR, which needs --cyclic"
+    } else {
+        return None;
+    };
+    Some(why.to_string())
+}
+
+/// Why `serve --cyclic` refuses its `--prm-write` records, or `None`.
+///
+/// The records are written to the device before any command arrives, so
+/// `--read-only` cannot cover them the way it covers the write commands, and
+/// changing a device's parameterisation needs the same confirmation as
+/// driving its outputs.
+fn refused_prm_write(
+    prm_writes: usize,
+    read_only: bool,
+    on_the_bench: bool,
+) -> Option<&'static str> {
+    if prm_writes == 0 {
+        None
+    } else if read_only {
+        Some("--prm-write writes records, which --read-only refuses")
+    } else if !on_the_bench {
+        Some("missing --i-am-on-the-bench")
+    } else {
+        None
+    }
+}
+
 fn run(cli: &Cli) -> Result<i32, String> {
     // Before every early return below, so an argument is judged the same way
     // whichever command it is passed with: a value this rejects must not be
@@ -3780,27 +4237,25 @@ fn run(cli: &Cli) -> Result<i32, String> {
             allow_mask,
             i_am_on_the_bench,
             seconds,
+            tolerate_missing_io_records,
+            initial_level,
+            reject_dcp_set,
+            prm_write,
         } => {
             let cyclic_opts = match cyclic {
-                // Refuse rather than ignore: a caller that passed --allow-mask
-                // believes it armed those bits, and silently serving acyclic
-                // only would leave that belief standing.
-                false if *allow_mask != 0 => {
-                    return Err(
-                        "--allow-mask only applies to the output image, which needs --cyclic"
-                            .to_string(),
-                    )
+                false => {
+                    if let Some(why) = refused_without_cyclic(&CyclicOnlyFlags {
+                        allow_mask: *allow_mask,
+                        tolerate_missing_io_records: *tolerate_missing_io_records,
+                        initial_level: *initial_level,
+                        reject_dcp_set: *reject_dcp_set,
+                        prm_writes: prm_write.len(),
+                        exclude_zero_io_submodules: *exclude_zero_io_submodules,
+                    }) {
+                        return Err(why);
+                    }
+                    None
                 }
-                // Same reasoning as --allow-mask: the flag only means
-                // something for the AR that --cyclic opens.
-                false if *exclude_zero_io_submodules => {
-                    return Err(
-                        "--exclude-zero-io-submodules only applies to the cyclic AR, which \
-                         needs --cyclic"
-                            .to_string(),
-                    )
-                }
-                false => None,
                 true => {
                     let gsdml = gsdml.as_deref().ok_or(
                         "--cyclic needs --gsdml: the submodule layout sizes the IOCRs, and \
@@ -3816,6 +4271,12 @@ fn run(cli: &Cli) -> Result<i32, String> {
                                 .to_string(),
                         );
                     }
+                    if let Some(why) =
+                        refused_prm_write(prm_write.len(), *read_only, *i_am_on_the_bench)
+                    {
+                        emit(&refused_setup_line(why));
+                        return Err(why.to_string());
+                    }
                     Some(ServeCyclic {
                         gsdml_path: gsdml,
                         cycle_ms: *cycle_ms,
@@ -3823,6 +4284,10 @@ fn run(cli: &Cli) -> Result<i32, String> {
                         exclude_zero_io_submodules: *exclude_zero_io_submodules,
                         allow_mask: *allow_mask,
                         seconds: *seconds,
+                        tolerate_missing_io_records: *tolerate_missing_io_records,
+                        initial_level: *initial_level,
+                        reject_dcp_set: *reject_dcp_set,
+                        prm_writes: prm_write.clone(),
                     })
                 }
             };
@@ -3863,6 +4328,161 @@ mod tests {
 
     fn parse(args: &[&str]) -> Cli {
         Cli::try_parse_from(args).expect("valid args")
+    }
+
+    #[test]
+    fn prm_write_parses_numbers_and_hex_data() {
+        assert_eq!(
+            parse_prm_write("1:0x0001:0x0064:01020304").unwrap(),
+            PrmWrite {
+                slot: 1,
+                subslot: 1,
+                index: 0x0064,
+                data: vec![0x01, 0x02, 0x03, 0x04],
+            }
+        );
+        assert_eq!(parse_prm_write("1:1:47:ab").unwrap().index, 47);
+        for bad in [
+            "1:1:0x0064",
+            "1:1:0x0064:",
+            "1:1:0x0064:abc",
+            "1:1:0x0064:zz",
+            "x:1:2:00",
+            "0:0x18000:1:00",
+            "0:1:2:3:4",
+            // Non-ASCII data with an even byte count must be refused, not
+            // sliced through the middle of a character.
+            "0:1:2:aéb",
+            "0:1:2:éé",
+            // A leading `+` is not a digit, in the data or in a number.
+            "0:1:2:+f",
+            "+0:1:2:ab",
+            "0:+1:2:ab",
+            "0:0x+10:2:ab",
+            "0:0x:2:ab",
+            "0::2:ab",
+        ] {
+            assert!(parse_prm_write(bad).is_err(), "{bad} must be refused");
+        }
+    }
+
+    #[test]
+    fn serve_refuses_cyclic_only_options_without_cyclic() {
+        let none = CyclicOnlyFlags {
+            allow_mask: 0,
+            tolerate_missing_io_records: false,
+            initial_level: 0,
+            reject_dcp_set: false,
+            prm_writes: 0,
+            exclude_zero_io_submodules: false,
+        };
+        assert_eq!(refused_without_cyclic(&none), None);
+        let cases: [(CyclicOnlyFlags, &str); 6] = [
+            (
+                CyclicOnlyFlags {
+                    allow_mask: 0x02,
+                    ..none
+                },
+                "--allow-mask",
+            ),
+            (
+                CyclicOnlyFlags {
+                    tolerate_missing_io_records: true,
+                    ..none
+                },
+                "--tolerate-missing-io-records",
+            ),
+            (
+                CyclicOnlyFlags {
+                    initial_level: 0x01,
+                    ..none
+                },
+                "--initial-level",
+            ),
+            (
+                CyclicOnlyFlags {
+                    reject_dcp_set: true,
+                    ..none
+                },
+                "--reject-dcp-set",
+            ),
+            (
+                CyclicOnlyFlags {
+                    prm_writes: 1,
+                    ..none
+                },
+                "--prm-write",
+            ),
+            (
+                CyclicOnlyFlags {
+                    exclude_zero_io_submodules: true,
+                    ..none
+                },
+                "--exclude-zero-io-submodules",
+            ),
+        ];
+        for (flags, name) in cases {
+            let why = refused_without_cyclic(&flags)
+                .unwrap_or_else(|| panic!("{name} without --cyclic must be refused"));
+            assert!(why.contains(name), "{name}: {why}");
+            assert!(why.contains("needs --cyclic"), "{name}: {why}");
+        }
+    }
+
+    #[test]
+    fn prm_write_needs_the_bench_and_no_read_only() {
+        assert_eq!(refused_prm_write(0, true, false), None);
+        assert_eq!(refused_prm_write(0, false, false), None);
+        assert_eq!(refused_prm_write(1, false, true), None);
+        assert!(refused_prm_write(1, true, true).is_some_and(|why| why.contains("--read-only")));
+        assert_eq!(
+            refused_prm_write(2, false, false),
+            Some("missing --i-am-on-the-bench")
+        );
+    }
+
+    #[test]
+    fn serve_takes_reject_dcp_set_and_repeated_prm_write() {
+        let cli = parse(&[
+            "profinet",
+            "-i",
+            "en8",
+            "serve",
+            "dev",
+            "--cyclic",
+            "--gsdml",
+            "g.xml",
+            "--reject-dcp-set",
+            "--prm-write",
+            "1:1:0x0064:0102",
+            "--prm-write",
+            "1:1:0x0065:0304",
+        ]);
+        match cli.command {
+            Command::Serve {
+                reject_dcp_set,
+                prm_write,
+                ..
+            } => {
+                assert!(reject_dcp_set);
+                assert_eq!(prm_write.len(), 2);
+                assert_eq!(prm_write[1].index, 0x0065);
+                assert_eq!(prm_write[1].data, vec![0x03, 0x04]);
+            }
+            _ => panic!("serve expected"),
+        }
+        let plain = parse(&["profinet", "-i", "en8", "serve", "dev"]);
+        match plain.command {
+            Command::Serve {
+                reject_dcp_set,
+                prm_write,
+                ..
+            } => {
+                assert!(!reject_dcp_set, "off by default");
+                assert!(prm_write.is_empty());
+            }
+            _ => panic!("serve expected"),
+        }
     }
 
     #[test]
@@ -4404,6 +5024,145 @@ mod tests {
             parse_input_data_length(&[0x00, 0x15, 0x00, 0x30, 0x01, 0x00, 0xff]),
             None
         );
+    }
+
+    /// A read of 0x8028 (32808) answered with a PNIO status the tolerance
+    /// accepts: ErrorCode 0xDE (IODReadRes), ErrorDecode 0x80 (PNIORW),
+    /// ErrorCode1 0xA9 "application: feature not supported" (IEC 61158-6-10).
+    const NOT_PROVIDED: &str = "index 32808: PNIO error status 0xDE80A900";
+
+    #[test]
+    fn preflight_tolerates_only_a_record_the_device_does_not_provide() {
+        let record = parse_hex(INPUT_RECORD).unwrap();
+        // Strict: a device error stops, as before.
+        assert!(preflight_input_length(Err(NOT_PROVIDED.into()), 16, false).is_err());
+        assert!(preflight_input_length(Ok(vec![]), 16, false).is_err());
+        // Tolerant: the GSDML length, flagged as unverified.
+        assert_eq!(
+            preflight_input_length(Err(NOT_PROVIDED.into()), 16, true),
+            Ok((16, true))
+        );
+        assert_eq!(preflight_input_length(Ok(vec![]), 16, true), Ok((16, true)));
+        // A readable record is still compared, tolerance or not.
+        assert_eq!(
+            preflight_input_length(Ok(record.clone()), 99, true),
+            Ok((16, false))
+        );
+        assert_eq!(
+            preflight_input_length(Ok(record), 99, false),
+            Ok((16, false))
+        );
+        // Neither a transport failure, a BUSY nor a malformed record is excused.
+        assert!(preflight_input_length(Err("timeout".into()), 16, true).is_err());
+        let busy =
+            format!("index 32808: PNIO error status 0x{PNIO_BUSY_STATUS} (after 3 attempts)");
+        assert!(preflight_input_length(Err(busy), 16, true).is_err());
+        assert!(preflight_input_length(Ok(vec![0u8; 7]), 16, true).is_err());
+    }
+
+    #[test]
+    fn only_an_absent_record_counts_as_not_provided() {
+        let err = |status: &str| -> Result<Vec<u8>, String> {
+            Err(format!(
+                "index 32808: PNIO error status 0x{status} (decoded text)"
+            ))
+        };
+        assert!(io_record_not_provided(&Ok(vec![])));
+        assert!(io_record_not_provided(&err("DE80B000")), "invalid index");
+        assert!(
+            io_record_not_provided(&err("DE80A900")),
+            "feature not supported"
+        );
+        for refusal in [
+            "DE80B200", // invalid slot/subslot: a wrong submodule address
+            "DE80B300", // type conflict
+            "DE80B500", // state conflict
+            "DE80B600", // access denied
+            PNIO_BUSY_STATUS,
+            "DE81B000", // not ErrorDecode PNIORW
+            "DF80B000", // not an IODReadRes ErrorCode
+        ] {
+            assert!(
+                !io_record_not_provided(&err(refusal)),
+                "{refusal} must stop"
+            );
+        }
+        assert!(!io_record_not_provided(&Err("timeout".into())));
+        assert!(!io_record_not_provided(&Ok(vec![0u8; 7])));
+    }
+
+    #[test]
+    fn a_not_provided_record_names_how_it_was_answered() {
+        assert_eq!(not_provided_reason(&Ok(vec![])), "empty record");
+        assert_eq!(not_provided_reason(&Err("why".into())), "why");
+    }
+
+    #[test]
+    fn ownership_probe_tolerates_only_a_record_the_device_does_not_provide() {
+        let safe = parse_hex(OUTPUT_RECORD).unwrap();
+        let mut held = safe.clone();
+        let at = 12 + held[8] as usize;
+        held[at] = 0x02;
+        for tolerate in [false, true] {
+            assert_eq!(
+                ownership_probe_verdict(&Ok(safe.clone()), tolerate),
+                (true, false)
+            );
+            // A bit held by someone else refuses, whatever the flag says.
+            assert_eq!(
+                ownership_probe_verdict(&Ok(held.clone()), tolerate),
+                (false, false)
+            );
+            assert_eq!(
+                ownership_probe_verdict(&Err("timeout".into()), tolerate),
+                (false, false)
+            );
+            assert_eq!(
+                ownership_probe_verdict(&Ok(vec![0u8; 7]), tolerate),
+                (false, false)
+            );
+        }
+        assert_eq!(
+            ownership_probe_verdict(&Err(NOT_PROVIDED.into()), false),
+            (false, false)
+        );
+        assert_eq!(ownership_probe_verdict(&Ok(vec![]), false), (false, false));
+        assert_eq!(
+            ownership_probe_verdict(&Err(NOT_PROVIDED.into()), true),
+            (true, true)
+        );
+        assert_eq!(ownership_probe_verdict(&Ok(vec![]), true), (true, true));
+    }
+
+    #[test]
+    fn commanding_needs_a_submodule_with_outputs() {
+        let slot = |slot, input_length, output_length| IoSlot {
+            slot,
+            subslot: 1,
+            module_ident: 0,
+            submodule_ident: 0,
+            input_length,
+            output_length,
+        };
+        let inputs_only = [slot(0, 0, 0), slot(1, 4, 0)];
+        assert!(output_submodule(&inputs_only, (1, 1), true).is_err());
+        assert_eq!(output_submodule(&inputs_only, (1, 1), false), Ok((1, 1)));
+        let with_output = [slot(1, 4, 0), slot(2, 0, 1)];
+        for commanding in [false, true] {
+            assert_eq!(
+                output_submodule(&with_output, (1, 1), commanding),
+                Ok((2, 1))
+            );
+        }
+    }
+
+    #[test]
+    fn initial_level_stays_inside_the_allow_mask() {
+        assert!(check_initial_level(0x00, 0x00).is_ok());
+        assert!(check_initial_level(0x02, 0x02).is_ok());
+        assert!(check_initial_level(0x02, 0x06).is_ok());
+        assert!(check_initial_level(0x02, 0x00).is_err());
+        assert!(check_initial_level(0x03, 0x02).is_err());
     }
 
     /// A 0x8029 RecordOutputDataObjectElement carrying the all-zero control
@@ -5130,6 +5889,10 @@ mod tests {
             input_status_line(1, 1, 2, 0x00),
             r#"{"type":"input_status","host_us":1,"slot":1,"subslot":2,"iops":0,"good":false}"#
         );
+        assert_eq!(
+            device_alarm_line(1, 0x0001, "Diagnosis", true, 0, 1, 2, 3),
+            r#"{"type":"device_alarm","host_us":1,"alarm_type":1,"name":"Diagnosis","high_priority":true,"api":0,"slot":1,"subslot":2,"seq":3}"#
+        );
 
         // Shutdown.
         assert_eq!(
@@ -5334,6 +6097,10 @@ mod tests {
             ("output", output_line(4, false, nasty)),
             ("safe_shutdown", safe_shutdown_line(nasty, true, nasty)),
             ("alarm", alarm_line(nasty, nasty)),
+            (
+                "device_alarm",
+                device_alarm_line(1, 1, nasty, false, 0, 1, 2, 3),
+            ),
             (
                 "result",
                 result_line(
