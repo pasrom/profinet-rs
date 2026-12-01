@@ -36,7 +36,7 @@ pub const DEFAULT_TAG_HEADER_HIGH: u16 = 0xC000;
 pub const DEFAULT_TAG_HEADER_LOW: u16 = 0xA000;
 
 /// Configuration for IOCR setup (IOCRSetup): slot list plus timing factors
-/// consumed by [`iocr_block_req`] and [`expected_submodule_block`].
+/// consumed by [`iocr_block_req`] and [`expected_submodule_blocks`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IocrSetup {
     /// IO slots to include in cyclic exchange.
@@ -57,8 +57,9 @@ pub struct IocrSetup {
 ///
 /// Keeping the topology whole is the default because a submodule without
 /// process data still belongs to the configuration: it is
-/// declared in the ExpectedSubmodule block as NO_IO, and it contributes one
-/// consumer-status byte to each IOCR. That is what the spec describes and what
+/// declared in the ExpectedSubmodule block as NO_IO, and it takes part in the
+/// cyclic exchange as an input of length 0: its IOPS byte in the Input CR and
+/// its IOCS byte in the Output CR. That is what the spec describes and what
 /// a device that follows it expects to be told.
 ///
 /// Some devices refuse the Connect when such a submodule is in the AR. For
@@ -129,10 +130,26 @@ fn iocr_api_object(out: &mut Vec<u8>, slot: u16, subslot: u16, frame_offset: u16
     out.extend_from_slice(&frame_offset.to_be_bytes());
 }
 
-/// IOCRBlockReq (0x0102) as `_build_iocr_block`: fixed 46-byte header plus
-/// one API sub-block (api 0) listing an IODataObject per submodule carrying
-/// data in this IOCR's direction, then an IOCS entry for every other
-/// submodule; frame offsets accumulate data length + 1 IOPS byte per data
+/// Whether a submodule has an IODataObject in the Input CR: every submodule
+/// with input data, and every submodule without any IO data (NO_IO), which
+/// IEC 61158-6-10 treats as an input submodule of data length 0 for the
+/// placement of its IOPS and IOCS.
+pub(crate) fn in_input_cr(slot: &IoSlot) -> bool {
+    slot.input_length > 0 || slot.output_length == 0
+}
+
+/// Whether a submodule has an IODataObject in the Output CR: every submodule
+/// with output data.
+pub(crate) fn in_output_cr(slot: &IoSlot) -> bool {
+    slot.output_length > 0
+}
+
+/// IOCRBlockReq (0x0102): fixed 46-byte header plus one API sub-block (api 0)
+/// listing an IODataObject per submodule that provides data in this IOCR's
+/// direction, then an IOCS entry per submodule that provides data in the
+/// other direction. A submodule without IO data counts as an input submodule
+/// of length 0: IODataObject (just its IOPS) in the Input CR, IOCS in the
+/// Output CR. Frame offsets accumulate data length + 1 IOPS byte per data
 /// object and 1 byte per IOCS. `iocr_type` is 1=Input (the controller proposes
 /// frame_id 0xC000+ref, in the RTC1 range) or 2=Output (the controller sends
 /// 0xFFFF and the device assigns the frame ID, returning it in the
@@ -142,29 +159,28 @@ pub fn iocr_block_req(iocr_type: u16, iocr_reference: u16, setup: &IocrSetup) ->
     let mut objects = Vec::new();
     let mut num_objects: u16 = 0;
     let mut frame_offset: usize = 0;
-    for slot in &setup.io_slots {
+    type Side = fn(&IoSlot) -> bool;
+    let (provides, consumes): (Side, Side) = if iocr_type == 1 {
+        (in_input_cr, in_output_cr)
+    } else {
+        (in_output_cr, in_input_cr)
+    };
+    for slot in setup.io_slots.iter().filter(|s| provides(s)) {
         let data_len = if iocr_type == 1 {
             slot.input_length
         } else {
             slot.output_length
         };
-        if data_len > 0 {
-            iocr_api_object(&mut objects, slot.slot, slot.subslot, frame_offset as u16);
-            frame_offset += data_len + 1; // data + IOPS
-            num_objects += 1;
-        }
+        iocr_api_object(&mut objects, slot.slot, slot.subslot, frame_offset as u16);
+        frame_offset += data_len + 1; // data + IOPS
+        num_objects += 1;
     }
 
-    // IOCS entries: all other submodules (each contributes 1 status byte).
+    // IOCS entries: the submodules providing data in the other direction
+    // (each contributes 1 status byte).
     let mut iocs = Vec::new();
     let mut iocs_count: u16 = 0;
-    for slot in &setup.io_slots {
-        if iocr_type == 1 && slot.input_length > 0 {
-            continue;
-        }
-        if iocr_type == 2 && slot.output_length > 0 {
-            continue;
-        }
+    for slot in setup.io_slots.iter().filter(|s| consumes(s)) {
         iocr_api_object(&mut iocs, slot.slot, slot.subslot, frame_offset as u16);
         frame_offset += 1;
         iocs_count += 1;
@@ -229,14 +245,19 @@ pub fn alarm_cr_block(local_alarm_reference: u16, transport: u16, priority: u16)
     out
 }
 
-/// ExpectedSubmoduleBlockReq (0x0104) as `_build_expected_submodule_block` +
-/// `ExpectedSubmoduleBlockReq.to_bytes`: submodules are grouped into one API
-/// entry per (api 0, slot) in first-seen order, the entry's module ident
+/// ExpectedSubmoduleBlockReq (0x0104), one block per slot. The submodules are
+/// grouped per (api 0, slot) in first-seen order, the entry's module ident
 /// taken from the first submodule; SubmoduleProperties is the type derived
 /// from the IO lengths (0=NO_IO, 1=INPUT, 2=OUTPUT, 3=INPUT_OUTPUT) and the
 /// data-description count is implied by it (NO_IO gets one Input description
 /// with length 0, INPUT_OUTPUT gets Input then Output).
-pub fn expected_submodule_block(setup: &IocrSetup) -> Vec<u8> {
+///
+/// An ExpectedSubmoduleBlockReq describes a single slot: its API entries all
+/// carry the same SlotNumber. The Python original puts every slot into one
+/// block as separate API entries (all API 0); devices that check the
+/// SlotNumber within the block reject that connect. Here each slot gets its
+/// own block with one API entry; the entry bytes are the same as before.
+pub fn expected_submodule_blocks(setup: &IocrSetup) -> Vec<u8> {
     // API entries: (slot, module_ident, submodule bytes, submodule count).
     let mut apis: Vec<(u16, u32, Vec<u8>, u16)> = Vec::new();
 
@@ -279,23 +300,29 @@ pub fn expected_submodule_block(setup: &IocrSetup) -> Vec<u8> {
         entry.3 += 1;
     }
 
-    // Body: NumberOfAPIs ++ per API: api ++ slot ++ module_ident ++
-    // module_properties(0) ++ num_submodules ++ submodules.
-    let mut body = Vec::new();
-    body.extend_from_slice(&(apis.len() as u16).to_be_bytes());
+    // Per slot one block. Body: NumberOfAPIs(1) ++ api ++ slot ++
+    // module_ident ++ module_properties(0) ++ num_submodules ++ submodules.
+    let mut out = Vec::new();
     for (slot, module_ident, submodules, num_submodules) in &apis {
+        let mut body = Vec::with_capacity(16 + submodules.len());
+        body.extend_from_slice(&1u16.to_be_bytes()); // NumberOfAPIs
         body.extend_from_slice(&0u32.to_be_bytes()); // API
         body.extend_from_slice(&slot.to_be_bytes());
         body.extend_from_slice(&module_ident.to_be_bytes());
         body.extend_from_slice(&0u16.to_be_bytes()); // ModuleProperties
         body.extend_from_slice(&num_submodules.to_be_bytes());
         body.extend_from_slice(submodules);
+        block_header(&mut out, 0x0104, (body.len() + 2) as u16);
+        out.extend_from_slice(&body);
     }
-
-    let mut out = Vec::with_capacity(6 + body.len());
-    block_header(&mut out, 0x0104, (body.len() + 2) as u16);
-    out.extend_from_slice(&body);
     out
+}
+
+/// [`expected_submodule_blocks`] under its former name. The bytes are the
+/// new ones, one block per slot, not the single block the name suggests.
+#[deprecated(note = "renamed to `expected_submodule_blocks`: one block per slot")]
+pub fn expected_submodule_block(setup: &IocrSetup) -> Vec<u8> {
+    expected_submodule_blocks(setup)
 }
 
 // The argument list mirrors the wire fields one-to-one, so the count is
@@ -304,7 +331,7 @@ pub fn expected_submodule_block(setup: &IocrSetup) -> Vec<u8> {
 /// Full Connect Record RPC request for a fresh connection, exactly as
 /// `connect()` with an IOCR setup assembles it: ARBlockReq (IOCARSingle) ->
 /// input IOCRBlockReq -> output IOCRBlockReq -> AlarmCRBlockReq ->
-/// ExpectedSubmoduleBlockReq, wrapped in NRD and the RPC request header
+/// one ExpectedSubmoduleBlockReq per slot, wrapped in NRD and the RPC request header
 /// (op=CONNECT). The IOCR references (input 1, output 2) and local alarm
 /// reference (1) are the values a fresh RPCCon's counters assign.
 pub fn build_connect_request(
@@ -329,7 +356,7 @@ pub fn build_connect_request(
     body.extend_from_slice(&iocr_block_req(1, 1, setup)); // input IOCR
     body.extend_from_slice(&iocr_block_req(2, 2, setup)); // output IOCR
     body.extend_from_slice(&alarm_cr_block(1, 0, 0));
-    body.extend_from_slice(&expected_submodule_block(setup));
+    body.extend_from_slice(&expected_submodule_blocks(setup));
     rpc::rpc_request(
         object_uuid,
         iface_uuid,

@@ -704,11 +704,33 @@ fn set_all_iops_does_not_corrupt_data_via_iocs_objects() {
 }
 
 #[test]
-fn output_iocr_no_iocs_when_all_have_output() {
+fn output_iocr_has_iocs_for_input_output_slots() {
+    // An input/output submodule provides data in both directions, so the
+    // controller acknowledges its input with an IOCS in the output IOCR, after
+    // its own output data and IOPS.
     let slots = [fake_slot(1, 1, 4, 4)];
     let (_input_iocr, output_iocr) = build_iocr_configs(&slots, 0xC001, 0xC000, 32, 32, 3);
-    assert_eq!(output_iocr.objects.len(), 1);
+    assert_eq!(output_iocr.objects.len(), 2);
     assert_eq!(output_iocr.objects[0].data_length, 4);
+    assert_eq!(output_iocr.objects[1].iocs_offset, Some(5));
+}
+
+#[test]
+fn no_io_slot_is_an_input_object_of_length_zero() {
+    // A submodule without IO data counts as input of length 0: an object in
+    // the input IOCR (just its IOPS byte) and an IOCS in the output IOCR.
+    let slots = [fake_slot(0, 1, 0, 0), fake_slot(1, 1, 8, 0)];
+    let (input_iocr, output_iocr) = build_iocr_configs(&slots, 0xC001, 0xC000, 32, 32, 3);
+    assert_eq!(input_iocr.objects[0].slot, 0);
+    assert_eq!(input_iocr.objects[0].data_length, 0);
+    assert_eq!(input_iocr.objects[0].iops_offset, 0);
+    assert_eq!(input_iocr.objects[1].frame_offset, 1);
+    let iocs: Vec<_> = output_iocr
+        .objects
+        .iter()
+        .map(|o| (o.slot, o.iocs_offset))
+        .collect();
+    assert_eq!(iocs, [(0, Some(0)), (1, Some(1))]);
 }
 
 #[test]
@@ -1023,4 +1045,56 @@ fn set_all_iocs_only_dirties_the_buffer_on_a_change() {
 
     builder.set_all_iocs(IOXS_BAD);
     assert!(builder.is_dirty(), "a real change must dirty it again");
+}
+
+#[test]
+fn a_no_io_submodule_reports_its_status_but_no_data() {
+    // A submodule without IO data is an input object of length 0: its IOPS is
+    // in the frame and counts, but there is no data to hand to the
+    // application. Delivering it produced one empty data event per frame and
+    // per such submodule.
+    let slots = [fake_slot(0, 1, 0, 0), fake_slot(1, 1, 4, 0)];
+    let (input, output) = build_iocr_configs(&slots, 0xC001, 0xC000, 32, 32, 3);
+    let ctrl = make_controller_with(input, output, 3);
+    ctrl.transition(CyclicState::Running);
+    let data = Arc::new(Mutex::new(Vec::new()));
+    let status = Arc::new(Mutex::new(Vec::new()));
+    let (d, s) = (Arc::clone(&data), Arc::clone(&status));
+    ctrl.on_input(move |slot, subslot, bytes| {
+        d.lock().unwrap().push((slot, subslot, bytes.to_vec()))
+    });
+    ctrl.on_input_status(move |slot, subslot, iops| s.lock().unwrap().push((slot, subslot, iops)));
+
+    // Slot 0's IOPS at 0, then slot 1's four data octets and its IOPS at 5.
+    let mut payload = vec![0x80, 0x0A, 0x0B, 0x0C, 0x0D, 0x80];
+    payload.resize(40, 0);
+    ctrl.process_input_frame(&build_input_eth_frame(&ctrl, 1, Some(payload), None));
+
+    assert_eq!(
+        *status.lock().unwrap(),
+        vec![(0, 1, 0x80), (1, 1, 0x80)],
+        "both submodules report their status"
+    );
+    assert_eq!(
+        *data.lock().unwrap(),
+        vec![(1, 1, vec![0x0A, 0x0B, 0x0C, 0x0D])],
+        "only the submodule with data is delivered"
+    );
+    assert!(ctrl.is_input_good(0, 1));
+}
+
+#[test]
+fn set_iocs_reaches_an_input_output_submodule() {
+    // The output IOCR holds the submodule's data object (data, IOPS at 4) and,
+    // after it, its IOCS at 5. The lookup stopped at the data object, which
+    // has no IOCS, and left the byte untouched.
+    let slots = [fake_slot(1, 1, 4, 4)];
+    let (_input, output) = build_iocr_configs(&slots, 0xC001, 0xC000, 32, 32, 3);
+    let mut builder = CyclicDataBuilder::new(output);
+    builder.set_iocs(1, 1, IOXS_GOOD);
+    builder.swap();
+    let payload = builder.build();
+    assert_eq!(payload[5], IOXS_GOOD, "IOCS written");
+    assert_eq!(payload[4], 0x00, "IOPS untouched");
+    assert_eq!(&payload[..4], &[0; 4], "data untouched");
 }

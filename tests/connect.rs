@@ -10,11 +10,12 @@
 
 use profinet_rs::connect::{
     alarm_cr_block, apply_zero_io_exclusion, ar_block_req, build_connect_request,
-    expected_submodule_block, iocr_block_req, IocrSetup, AR_PROPERTIES_DEVICE_ACCESS,
+    expected_submodule_blocks, iocr_block_req, IocrSetup, AR_PROPERTIES_DEVICE_ACCESS,
     AR_PROPERTIES_IOCAR, AR_TYPE_IOCAR_SINGLE, AR_TYPE_IOSAR,
 };
 use profinet_rs::gsdml::{load_gsdml, DeviceSlot};
-use profinet_rs::rpc::{object_uuid, IFACE_UUID_DEVICE};
+use profinet_rs::rpc::{self, object_uuid, IFACE_UUID_DEVICE};
+use profinet_rs::rt::build_iocr_configs;
 
 fn golden() -> serde_json::Value {
     let raw = std::fs::read_to_string(concat!(
@@ -145,20 +146,104 @@ fn golden_ar_block_iocr_controller() {
     );
 }
 
+/// IOCRBlockReq split into its fixed header fields (block type, version and
+/// the fields from IOCRType up to the API count, without BlockLength and
+/// DataLength), the IODataObjects and the IOCS entries, each as
+/// (slot, subslot, frame offset).
+type IocrView = (Vec<u8>, Vec<(u16, u16, u16)>, Vec<(u16, u16, u16)>);
+
+fn iocr_view(block: &[u8]) -> IocrView {
+    let mut fixed = block[0..2].to_vec();
+    fixed.extend_from_slice(&block[4..16]);
+    fixed.extend_from_slice(&block[18..50]);
+    let list = |off: usize| -> (Vec<(u16, u16, u16)>, usize) {
+        let n = be16(block, off) as usize;
+        let items = (0..n)
+            .map(|i| {
+                let o = off + 2 + 6 * i;
+                (be16(block, o), be16(block, o + 2), be16(block, o + 4))
+            })
+            .collect();
+        (items, off + 2 + 6 * n)
+    };
+    let (objects, next) = list(50);
+    let (iocs, end) = list(next);
+    assert_eq!(end, block.len());
+    (fixed, objects, iocs)
+}
+
+// The fixture has four submodules without IO data (slot 0: 1, 0x8000,
+// 0x8001, 0x8002) and one with 47 input and 2 output bytes (1/1). A
+// submodule without IO data counts as input of length 0: its IODataObject
+// (just the IOPS byte) is in the Input CR and its IOCS in the Output CR. The
+// input/output submodule has an IODataObject in both CRs and an IOCS in both.
+// The header fields are unchanged from the Python reference.
 #[test]
-fn golden_iocr_block_input() {
+fn iocr_block_input_layout() {
+    let (fixed, objects, iocs) = iocr_view(&iocr_block_req(1, 1, &setup()));
+    let (ref_fixed, ..) = iocr_view(&hex::decode(golden_hex("iocr_block_input")).unwrap());
+    assert_eq!(fixed, ref_fixed);
     assert_eq!(
-        hex::encode(iocr_block_req(1, 1, &setup())),
-        golden_hex("iocr_block_input")
+        objects,
+        [
+            (0, 1, 0),
+            (0, 0x8000, 1),
+            (0, 0x8001, 2),
+            (0, 0x8002, 3),
+            (1, 1, 4)
+        ]
+    );
+    assert_eq!(iocs, [(1, 1, 52)]);
+}
+
+#[test]
+fn iocr_block_output_layout() {
+    let (fixed, objects, iocs) = iocr_view(&iocr_block_req(2, 2, &setup()));
+    let (ref_fixed, ..) = iocr_view(&hex::decode(golden_hex("iocr_block_output")).unwrap());
+    assert_eq!(fixed, ref_fixed);
+    assert_eq!(objects, [(1, 1, 0)]);
+    assert_eq!(
+        iocs,
+        [
+            (0, 1, 3),
+            (0, 0x8000, 4),
+            (0, 0x8001, 5),
+            (0, 0x8002, 6),
+            (1, 1, 7)
+        ]
     );
 }
 
 #[test]
-fn golden_iocr_block_output() {
-    assert_eq!(
-        hex::encode(iocr_block_req(2, 2, &setup())),
-        golden_hex("iocr_block_output")
-    );
+fn runtime_layout_matches_the_connect_blocks() {
+    // The cyclic controller decodes and fills the frames with the offsets the
+    // Connect request announced; both are built from the same slot list.
+    let s = setup();
+    let (input, output) = build_iocr_configs(&s.io_slots, 0xC001, 0x8001, 32, 128, 6);
+    let (_, in_objects, _) = iocr_view(&iocr_block_req(1, 1, &s));
+    let (_, out_objects, out_iocs) = iocr_view(&iocr_block_req(2, 2, &s));
+    let rt_in: Vec<_> = input
+        .objects
+        .iter()
+        .map(|o| (o.slot, o.subslot, o.frame_offset as u16))
+        .collect();
+    assert_eq!(rt_in, in_objects);
+    let rt_out_data: Vec<_> = output
+        .objects
+        .iter()
+        .filter(|o| o.iocs_offset.is_none())
+        .map(|o| (o.slot, o.subslot, o.frame_offset as u16))
+        .collect();
+    assert_eq!(rt_out_data, out_objects);
+    let rt_out_iocs: Vec<_> = output
+        .objects
+        .iter()
+        .filter_map(|o| o.iocs_offset.map(|off| (o.slot, o.subslot, off as u16)))
+        .collect();
+    assert_eq!(rt_out_iocs, out_iocs);
+    let data_length = |b: &[u8]| u16::from_be_bytes([b[16], b[17]]) as usize;
+    assert_eq!(input.data_length, data_length(&iocr_block_req(1, 1, &s)));
+    assert_eq!(output.data_length, data_length(&iocr_block_req(2, 2, &s)));
 }
 
 #[test]
@@ -169,12 +254,58 @@ fn golden_alarm_cr_block() {
     );
 }
 
+/// Re-encode an ExpectedSubmoduleBlockReq that lists several slots as API
+/// entries of one block (the Python reference) as one block per slot, with
+/// the API entry bytes unchanged.
+fn split_per_slot(block: &[u8]) -> Vec<u8> {
+    assert_eq!(be16(block, 0), 0x0104);
+    let num_apis = be16(block, 6) as usize;
+    let mut off = 8;
+    let mut out = Vec::new();
+    for _ in 0..num_apis {
+        let start = off;
+        let num_submodules = be16(block, off + 12) as usize;
+        off += 14;
+        for _ in 0..num_submodules {
+            let data_descriptions = if be16(block, off + 6) == 3 { 2 } else { 1 };
+            off += 8 + 6 * data_descriptions;
+        }
+        let entry = &block[start..off];
+        out.extend_from_slice(&0x0104u16.to_be_bytes());
+        out.extend_from_slice(&((entry.len() + 4) as u16).to_be_bytes());
+        out.extend_from_slice(&block[4..6]); // block version
+        out.extend_from_slice(&1u16.to_be_bytes());
+        out.extend_from_slice(entry);
+    }
+    assert_eq!(off, block.len(), "reference block fully consumed");
+    out
+}
+
 #[test]
-fn golden_expected_submodule_block() {
+fn golden_expected_submodule_blocks_one_per_slot() {
+    // Same API entries as the reference, but each slot in its own block.
+    let reference = hex::decode(golden_hex("expected_submodule_block")).unwrap();
     assert_eq!(
-        hex::encode(expected_submodule_block(&setup())),
-        golden_hex("expected_submodule_block")
+        hex::encode(expected_submodule_blocks(&setup())),
+        hex::encode(split_per_slot(&reference))
     );
+}
+
+#[test]
+fn expected_submodule_blocks_keep_one_slot_each() {
+    let blocks = expected_submodule_blocks(&setup());
+    let mut off = 0;
+    let mut slots = Vec::new();
+    while off < blocks.len() {
+        assert_eq!(be16(&blocks, off), 0x0104);
+        assert_eq!(be16(&blocks, off + 6), 1, "NumberOfAPIs");
+        slots.push(be16(&blocks, off + 12));
+        off += 4 + be16(&blocks, off + 2) as usize;
+    }
+    assert_eq!(off, blocks.len());
+    let unique: std::collections::BTreeSet<u16> = slots.iter().copied().collect();
+    assert_eq!(unique.len(), slots.len(), "every slot exactly once");
+    assert!(slots.len() > 1, "fixture has several slots");
 }
 
 #[test]
@@ -191,8 +322,52 @@ fn golden_connect_request() {
             &setup(),
             0,
         )),
-        golden_hex("connect_request")
+        hex::encode(reference_request_split_per_slot())
     );
+}
+
+/// The expected Connect request, assembled from the reference blocks (the
+/// wrapper is checked against the reference request itself in
+/// `reference_wrapper_reproduces_golden_request`).
+fn reference_request_split_per_slot() -> Vec<u8> {
+    let golden_block = |name: &str| hex::decode(golden_hex(name)).unwrap();
+    let body = golden_block("connect_body");
+    let parts = [
+        golden_block("ar_block_iocr_controller"),
+        golden_block("iocr_block_input"),
+        golden_block("iocr_block_output"),
+        golden_block("alarm_cr_block"),
+        golden_block("expected_submodule_block"),
+    ];
+    assert_eq!(body, parts.concat(), "reference body is the five blocks");
+    // AR and AlarmCR blocks as in the reference; the IOCR blocks with the
+    // input placement of submodules without IO data (checked against the
+    // reference header and an explicit layout in iocr_block_*_layout); the
+    // expected submodules one block per slot.
+    let s = setup();
+    let mut expected = parts[0].clone();
+    expected.extend_from_slice(&iocr_block_req(1, 1, &s));
+    expected.extend_from_slice(&iocr_block_req(2, 2, &s));
+    expected.extend_from_slice(&parts[3]);
+    expected.extend_from_slice(&split_per_slot(&parts[4]));
+    wrap(&expected)
+}
+
+fn wrap(body: &[u8]) -> Vec<u8> {
+    rpc::rpc_request(
+        &object_uuid(0x00, 0x07, 0x0A, 0xBC),
+        &IFACE_UUID_DEVICE,
+        &activity_uuid(),
+        0,
+        rpc::CONNECT,
+        &rpc::nrd(body),
+    )
+}
+
+#[test]
+fn reference_wrapper_reproduces_golden_request() {
+    let body = hex::decode(golden_hex("connect_body")).unwrap();
+    assert_eq!(hex::encode(wrap(&body)), golden_hex("connect_request"));
 }
 
 #[test]
@@ -221,7 +396,8 @@ fn connect_body_block_order_and_lengths() {
     }
     // Every block_length must land exactly on the next block boundary.
     assert_eq!(off, body.len());
-    assert_eq!(types, [0x0101, 0x0102, 0x0102, 0x0103, 0x0104]);
+    assert_eq!(&types[..4], [0x0101, 0x0102, 0x0102, 0x0103]);
+    assert!(types.len() > 5 && types[4..].iter().all(|&t| t == 0x0104));
 }
 
 #[test]
@@ -249,14 +425,15 @@ fn ar_block_length_tracks_station_name() {
 
 #[test]
 fn iocr_data_length_has_minimum_40() {
-    // Input direction: 47 data + 1 IOPS + 4 IOCS = 52 > 40, so it is sent as
-    // is; output direction: 1 + 1 + 4 = 6 -> padded up to the 40-byte minimum.
-    // Both sides of the rule are covered by construction of the fixture.
+    // Input direction: 4 IOPS (no-IO submodules) + 47 data + 1 IOPS + 1 IOCS
+    // = 53 > 40, so it is sent as is; output direction: 2 + 1 + 5 IOCS = 8 ->
+    // padded up to the 40-byte minimum. Both sides of the rule are covered by
+    // construction of the fixture.
     let s = setup();
     let input = iocr_block_req(1, 1, &s);
     let output = iocr_block_req(2, 2, &s);
     let data_length = |b: &[u8]| u16::from_be_bytes([b[16], b[17]]);
-    assert_eq!(data_length(&input), 52);
+    assert_eq!(data_length(&input), 53);
     assert_eq!(data_length(&output), 40);
     // Frame IDs: the controller proposes 0xC000 + ref for the input CR, and
     // sends 0xFFFF for the output CR so the device assigns it and returns the
@@ -324,18 +501,19 @@ fn zero_io_exclusion_keeps_the_data_carrying_submodules_in_order() {
 }
 
 #[test]
-fn zero_io_exclusion_removes_their_iocs_bytes_from_the_iocr() {
+fn zero_io_exclusion_removes_their_status_bytes_from_the_iocr() {
     let full = setup();
     let trimmed = IocrSetup {
         io_slots: apply_zero_io_exclusion(full.io_slots.clone(), true),
         ..full.clone()
     };
 
-    // Full topology: one 47-byte input object plus its IOPS byte, then one
-    // consumer-status byte for each of the four submodules without inputs.
-    assert_eq!(iocr_counts(&iocr_block_req(1, 1, &full)), (52, 1, 4));
-    // Trimmed: the four status bytes are gone, and the frame shrinks by four.
-    assert_eq!(iocr_counts(&iocr_block_req(1, 1, &trimmed)), (48, 1, 0));
+    // Full topology: the four submodules without IO data as input objects of
+    // length 0 (one IOPS byte each), the 47-byte input object plus its IOPS
+    // byte, then the consumer-status byte for the output data of 1/1.
+    assert_eq!(iocr_counts(&iocr_block_req(1, 1, &full)), (53, 5, 1));
+    // Trimmed: the four IOPS bytes are gone, and the frame shrinks by four.
+    assert_eq!(iocr_counts(&iocr_block_req(1, 1, &trimmed)), (49, 1, 1));
 }
 
 #[test]
@@ -346,8 +524,24 @@ fn zero_io_exclusion_stops_declaring_them_as_expected_submodules() {
         ..full.clone()
     };
 
-    // NumberOfAPIs sits right behind the 6-byte block header; the API entries
-    // are one per slot, so slot 0 disappears entirely with its submodules.
-    assert_eq!(be16(&expected_submodule_block(&full), 6), 2);
-    assert_eq!(be16(&expected_submodule_block(&trimmed), 6), 1);
+    // One block per slot, so slot 0 disappears entirely with its submodules.
+    let count = |b: &[u8]| {
+        let (mut off, mut n) = (0, 0);
+        while off < b.len() {
+            off += 4 + be16(b, off + 2) as usize;
+            n += 1;
+        }
+        n
+    };
+    assert_eq!(count(&expected_submodule_blocks(&full)), 2);
+    assert_eq!(count(&expected_submodule_blocks(&trimmed)), 1);
+}
+
+#[test]
+#[allow(deprecated)]
+fn the_former_name_still_builds_the_same_blocks() {
+    assert_eq!(
+        profinet_rs::connect::expected_submodule_block(&setup()),
+        expected_submodule_blocks(&setup())
+    );
 }

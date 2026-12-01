@@ -28,6 +28,16 @@ Changes made in this port, relative to the Python original:
   first response that arrives.
 - Assorted robustness fixes around over-length decoding, buffer sizing and
   device-error classification.
+- The Connect request sends one ExpectedSubmoduleBlockReq per slot, each with
+  a single API entry for that slot. The Python original lists every slot as
+  an API entry of one block, which devices that require a constant
+  SlotNumber within the block refuse.
+- A submodule without IO data takes part in the cyclic exchange as an input
+  of length 0 (IODataObject with its IOPS in the Input CR, IOCS in the
+  Output CR), and an input/output submodule gets an IOCS in both CRs. The
+  Python original put the IOCS of a submodule without IO data into the Input
+  CR and gave it no IODataObject, which devices that cross-check the IOCRs
+  against the expected submodules refuse.
 
 Because this is a derivative of a GPL-3.0 work, **the whole project is
 GPL-3.0-only**. It cannot be relicensed or offered under a proprietary licence.
