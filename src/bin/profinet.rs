@@ -26,14 +26,16 @@ use serde::Serialize;
 use profinet_rs::alarm_listener::{AlarmEndpoint, AlarmListener};
 use profinet_rs::alarms::AlarmNotification;
 use profinet_rs::capture_check;
-use profinet_rs::connect::{apply_zero_io_exclusion, IocrSetup, CONTROLLER_ALARM_REF};
+use profinet_rs::connect::{
+    apply_dap_ident, apply_zero_io_exclusion, IocrSetup, CONTROLLER_ALARM_REF,
+};
 use profinet_rs::cyclic::{CyclicController, CyclicState};
 use profinet_rs::dcp;
 use profinet_rs::gsdml::{load_gsdml, IoSlot};
 use profinet_rs::im;
 use profinet_rs::pcap::{self, RawSocket};
 use profinet_rs::rt::{build_iocr_configs, is_rt_class_1_frame_id, IOXS_DATA_STATE_GOOD};
-use profinet_rs::transport::{RpcConn, READ_LENGTH};
+use profinet_rs::transport::{ModuleDiff, RpcConn, READ_LENGTH};
 use profinet_rs::util::{ip2s, mac2s, s2ip, s2mac};
 
 const RPC_TIMEOUT: Duration = Duration::from_secs(5);
@@ -373,6 +375,11 @@ enum Command {
         /// (device workaround; see `serve --help`).
         #[arg(long)]
         exclude_zero_io_submodules: bool,
+        /// Declare slot 0 in the Connect under this DAP module ident
+        /// (decimal or 0x hex) instead of the one the device reports; see
+        /// `serve --help`.
+        #[arg(long, value_name = "IDENT", value_parser = parse_u32_maybe_hex)]
+        dap_ident: Option<u32>,
     },
 
     /// Serve acyclic record reads and writes over stdin/stdout as NDJSON, so
@@ -513,6 +520,19 @@ enum Command {
         /// --reject-dcp-set alone.
         #[arg(long)]
         device_access_reject_dcp_set: bool,
+        /// Declare slot 0 in the Connect under this DAP module ident
+        /// (decimal or 0x hex) instead of the one the device reports.
+        ///
+        /// For a device that offers several DAPs and takes whichever the
+        /// Connect names. Only slot 0's ModuleIdentNumber changes; its
+        /// submodules are declared as the device reports them. A device that
+        /// does not take the ident refuses the Connect, or accepts it and
+        /// reports another module or a substitute for slot 0 in its
+        /// ModuleDiffBlock; either ends the session with an error that says
+        /// which. Refused together with --exclude-zero-io-submodules when that
+        /// leaves no slot 0. Needs --cyclic.
+        #[arg(long, value_name = "IDENT", value_parser = parse_u32_maybe_hex)]
+        dap_ident: Option<u32>,
         /// Write a record in the parameterisation phase of the IO AR, after
         /// Connect and before PrmEnd, as SLOT:SUBSLOT:INDEX:HEX (numbers
         /// decimal or 0x hex, data as hex octets), e.g. 1:1:0x0064:0102 writes
@@ -1293,6 +1313,7 @@ fn cmd_cyclic(
     duration: u64,
     submodules: &[String],
     exclude_zero_io_submodules: bool,
+    dap_ident: Option<u32>,
     timeout: Duration,
 ) -> Result<i32, String> {
     validate_cycle_ms(cycle_ms)?;
@@ -1339,8 +1360,18 @@ fn cmd_cyclic(
     let gsdml_device = load_gsdml(gsdml_path)?;
     let io_slots = gsdml_device.build_io_slots_from_device(&device_slots, None)?;
     let io_slots = apply_zero_io_exclusion(io_slots, exclude_zero_io_submodules);
+    let io_slots = match apply_dap_ident(io_slots, dap_ident) {
+        Ok(slots) => slots,
+        Err(e) => {
+            conn.release();
+            return Err(e);
+        }
+    };
 
     println!("Matching against GSDML...");
+    if let Some(ident) = dap_ident {
+        println!("  slot 0 declared as DAP module ident 0x{ident:08X}");
+    }
     let (mut total_in, mut total_out) = (0usize, 0usize);
     for s in &io_slots {
         if s.input_length > 0 || s.output_length > 0 {
@@ -1384,6 +1415,10 @@ fn cmd_cyclic(
         RPC_TIMEOUT,
     )?;
     let result = conn.connect(&cm_mac, CM_STATION_NAME, &setup)?;
+    if let Some(why) = refused_dap_ident(&conn.module_diffs, dap_ident) {
+        conn.release();
+        return Err(why);
+    }
     if !result.has_cyclic {
         conn.release();
         return Err("cyclic IO not established by device".to_string());
@@ -2793,6 +2828,7 @@ fn start_cyclic_tier(
     cycle_ms: u16,
     watchdog_factor: u16,
     exclude_zero_io_submodules: bool,
+    dap_ident: Option<u32>,
     require_safe_output: bool,
     tolerate_missing_io_records: bool,
     initial_level: u8,
@@ -2807,6 +2843,7 @@ fn start_cyclic_tier(
     let gsdml_device = load_gsdml(gsdml_path)?;
     let io_slots = gsdml_device.build_io_slots_from_device(&device_slots, None)?;
     let io_slots = apply_zero_io_exclusion(io_slots, exclude_zero_io_submodules);
+    let io_slots = apply_dap_ident(io_slots, dap_ident)?;
 
     // Pre-flight: the GSDML must agree with the running firmware about the
     // input image, or every cyclic frame decodes to zeros without any error.
@@ -2927,6 +2964,10 @@ fn start_cyclic_tier(
     )?;
     conn.set_reject_dcp_set(reject_dcp_set);
     let result = conn.connect(&cm_mac, CM_STATION_NAME, &setup)?;
+    if let Some(why) = refused_dap_ident(&conn.module_diffs, dap_ident) {
+        conn.release();
+        return Err(why);
+    }
     if !result.has_cyclic {
         conn.release();
         return Err("cyclic IO not established by device".to_string());
@@ -3269,6 +3310,7 @@ struct ServeCyclic<'a> {
     cycle_ms: u16,
     watchdog_factor: u16,
     exclude_zero_io_submodules: bool,
+    dap_ident: Option<u32>,
     allow_mask: u8,
     seconds: u64,
     tolerate_missing_io_records: bool,
@@ -3367,6 +3409,7 @@ fn cmd_serve(
                 c.cycle_ms,
                 c.watchdog_factor,
                 c.exclude_zero_io_submodules,
+                c.dap_ident,
                 commanding,
                 c.tolerate_missing_io_records,
                 initial_level,
@@ -3808,14 +3851,43 @@ fn json_field_u8(line: &str, key: &str) -> Option<u8> {
     }
 }
 
+/// Why the device did not take the `--dap-ident` it was asked for, or `None`.
+///
+/// The device can accept the AR and still say, in the ModuleDiffBlock, that
+/// slot 0 holds another module or a substitute. Its submodules may all be
+/// listed as fine, so the submodule check of the Connect does not catch this,
+/// and the session would run on a DAP other than the one asked for. Only
+/// checked when an ident was asked for: the default Connect is unchanged.
+fn refused_dap_ident(diffs: &[ModuleDiff], dap_ident: Option<u32>) -> Option<String> {
+    let ident = dap_ident?;
+    let slot0 = diffs.iter().find(|d| d.slot == 0 && !d.is_proper())?;
+    Some(format!(
+        "the device did not take DAP module ident 0x{ident:08X} for slot 0: its \
+         ModuleDiffBlock reports module ident 0x{:08X}, {}",
+        slot0.module_ident,
+        slot0.reason()
+    ))
+}
+
 /// clap value parser for a byte written decimal or as `0x` hex.
 fn parse_u8_maybe_hex(raw: &str) -> Result<u8, String> {
+    let v =
+        parse_u32_maybe_hex(raw).map_err(|e| e.replacen("invalid number", "invalid byte", 1))?;
+    u8::try_from(v).map_err(|e| format!("invalid byte {:?}: {e}", raw.trim()))
+}
+
+/// clap value parser for a 32-bit number written decimal or as `0x` hex.
+fn parse_u32_maybe_hex(raw: &str) -> Result<u32, String> {
     let raw = raw.trim();
+    // from_str_radix and parse take a leading '+'; a number here has none.
+    if raw.contains('+') {
+        return Err(format!("invalid number {raw:?}: no sign allowed"));
+    }
     match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        Some(hex) => u8::from_str_radix(hex, 16),
+        Some(hex) => u32::from_str_radix(hex, 16),
         None => raw.parse(),
     }
-    .map_err(|e| format!("invalid byte {raw:?}: {e}"))
+    .map_err(|e| format!("invalid number {raw:?}: {e}"))
 }
 
 fn parse_control_cmd(line: &str) -> Result<ControlCmd, String> {
@@ -4079,6 +4151,7 @@ struct CyclicOnlyFlags {
     reject_dcp_set: bool,
     prm_writes: usize,
     exclude_zero_io_submodules: bool,
+    dap_ident: Option<u32>,
 }
 
 /// Why `serve` without `--cyclic` refuses the given options, or `None`.
@@ -4097,6 +4170,8 @@ fn refused_without_cyclic(f: &CyclicOnlyFlags) -> Option<String> {
         "--reject-dcp-set and --prm-write only apply to the IO AR, which needs --cyclic"
     } else if f.exclude_zero_io_submodules {
         "--exclude-zero-io-submodules only applies to the cyclic AR, which needs --cyclic"
+    } else if f.dap_ident.is_some() {
+        "--dap-ident only applies to the IO AR's expected submodules, which needs --cyclic"
     } else {
         return None;
     };
@@ -4241,6 +4316,7 @@ fn run(cli: &Cli) -> Result<i32, String> {
             duration,
             submodule,
             exclude_zero_io_submodules,
+            dap_ident,
         } => cmd_cyclic(
             iface,
             target,
@@ -4249,6 +4325,7 @@ fn run(cli: &Cli) -> Result<i32, String> {
             *duration,
             submodule,
             *exclude_zero_io_submodules,
+            *dap_ident,
             timeout,
         ),
         Command::Serve {
@@ -4268,6 +4345,7 @@ fn run(cli: &Cli) -> Result<i32, String> {
             initial_level,
             reject_dcp_set,
             device_access_reject_dcp_set,
+            dap_ident,
             prm_write,
         } => {
             let cyclic_opts = match cyclic {
@@ -4279,6 +4357,7 @@ fn run(cli: &Cli) -> Result<i32, String> {
                         reject_dcp_set: *reject_dcp_set,
                         prm_writes: prm_write.len(),
                         exclude_zero_io_submodules: *exclude_zero_io_submodules,
+                        dap_ident: *dap_ident,
                     }) {
                         return Err(why);
                     }
@@ -4310,6 +4389,7 @@ fn run(cli: &Cli) -> Result<i32, String> {
                         cycle_ms: *cycle_ms,
                         watchdog_factor: *watchdog_factor,
                         exclude_zero_io_submodules: *exclude_zero_io_submodules,
+                        dap_ident: *dap_ident,
                         allow_mask: *allow_mask,
                         seconds: *seconds,
                         tolerate_missing_io_records: *tolerate_missing_io_records,
@@ -4404,9 +4484,10 @@ mod tests {
             reject_dcp_set: false,
             prm_writes: 0,
             exclude_zero_io_submodules: false,
+            dap_ident: None,
         };
         assert_eq!(refused_without_cyclic(&none), None);
-        let cases: [(CyclicOnlyFlags, &str); 6] = [
+        let cases: [(CyclicOnlyFlags, &str); 7] = [
             (
                 CyclicOnlyFlags {
                     allow_mask: 0x02,
@@ -4448,6 +4529,13 @@ mod tests {
                     ..none
                 },
                 "--exclude-zero-io-submodules",
+            ),
+            (
+                CyclicOnlyFlags {
+                    dap_ident: Some(0x0D02),
+                    ..none
+                },
+                "--dap-ident",
             ),
         ];
         for (flags, name) in cases {
@@ -4512,6 +4600,91 @@ mod tests {
             }
             _ => panic!("serve expected"),
         }
+    }
+
+    #[test]
+    fn dap_ident_and_device_access_dcp_lock_are_off_by_default() {
+        match parse(&["profinet", "-i", "en8", "serve", "dev"]).command {
+            Command::Serve {
+                dap_ident,
+                device_access_reject_dcp_set,
+                reject_dcp_set,
+                ..
+            } => {
+                assert_eq!(dap_ident, None);
+                assert!(!device_access_reject_dcp_set);
+                assert!(!reject_dcp_set);
+            }
+            _ => panic!("serve expected"),
+        }
+        match parse(&["profinet", "-i", "en8", "cyclic", "dev", "--gsdml", "g.xml"]).command {
+            Command::Cyclic { dap_ident, .. } => assert_eq!(dap_ident, None),
+            _ => panic!("cyclic expected"),
+        }
+    }
+
+    #[test]
+    fn dap_ident_takes_hex_or_decimal() {
+        for (raw, want) in [("0x0D02", 0x0D02), ("3330", 3330), ("0XFFFFFFFF", u32::MAX)] {
+            match parse(&[
+                "profinet",
+                "-i",
+                "en8",
+                "cyclic",
+                "dev",
+                "--gsdml",
+                "g.xml",
+                "--dap-ident",
+                raw,
+            ])
+            .command
+            {
+                Command::Cyclic { dap_ident, .. } => assert_eq!(dap_ident, Some(want), "{raw}"),
+                _ => panic!("cyclic expected"),
+            }
+        }
+        for bad in [
+            "",
+            "0x",
+            "-1",
+            "+5",
+            "0x+D02",
+            "0x1_0000_0000",
+            "0x100000000",
+            "dap",
+        ] {
+            assert!(parse_u32_maybe_hex(bad).is_err(), "{bad} must be refused");
+        }
+        assert!(parse_u8_maybe_hex("0xZZ")
+            .is_err_and(|e| e.starts_with("invalid byte") && e.contains("invalid digit")));
+        assert!(parse_u8_maybe_hex("0x100").is_err_and(|e| e.starts_with("invalid byte")));
+        assert_eq!(parse_u8_maybe_hex("0xFF"), Ok(0xFF));
+    }
+
+    #[test]
+    fn a_dap_ident_the_device_did_not_take_is_refused() {
+        let wrong = ModuleDiff {
+            slot: 0,
+            module_ident: 0x0D01,
+            state: profinet_rs::transport::MODULE_STATE_WRONG_MODULE,
+        };
+        let proper = ModuleDiff {
+            state: profinet_rs::transport::MODULE_STATE_PROPER_MODULE,
+            ..wrong
+        };
+        let elsewhere = ModuleDiff { slot: 2, ..wrong };
+        let why = refused_dap_ident(&[wrong], Some(0x0D02)).expect("refused");
+        assert!(
+            why.contains("0x00000D02") && why.contains("0x00000D01"),
+            "{why}"
+        );
+        assert!(why.contains("wrong module"), "{why}");
+        // Taken: no entry, a proper module, or a difference in another slot.
+        assert_eq!(refused_dap_ident(&[], Some(0x0D02)), None);
+        assert_eq!(refused_dap_ident(&[proper], Some(0x0D02)), None);
+        assert_eq!(refused_dap_ident(&[elsewhere], Some(0x0D02)), None);
+        // Without --dap-ident the default Connect is not judged here.
+        assert_eq!(refused_dap_ident(&[wrong], None), None);
     }
 
     #[test]

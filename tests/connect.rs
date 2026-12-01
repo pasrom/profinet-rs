@@ -9,7 +9,7 @@
 //! watchdog_factor 6 / data_hold_factor 6.
 
 use profinet_rs::connect::{
-    alarm_cr_block, apply_zero_io_exclusion, ar_block_req, build_connect_request,
+    alarm_cr_block, apply_dap_ident, apply_zero_io_exclusion, ar_block_req, build_connect_request,
     build_device_access_connect_request, build_device_access_connect_request_with_properties,
     expected_submodule_blocks, iocr_block_req, IocrSetup, AR_PROPERTIES_DEVICE_ACCESS,
     AR_PROPERTIES_IOCAR, AR_PROPERTY_REJECT_DCP_SET, AR_TYPE_IOCAR_SINGLE, AR_TYPE_IOSAR,
@@ -544,6 +544,84 @@ fn the_former_name_still_builds_the_same_blocks() {
     assert_eq!(
         profinet_rs::connect::expected_submodule_block(&setup()),
         expected_submodule_blocks(&setup())
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Opt-in choice of the DAP module ident for slot 0. The default path is the
+// golden one above; these assert what the option changes and what it leaves.
+// ---------------------------------------------------------------------------
+
+/// A module ident no GSDML in this repository uses, so a match proves the
+/// option and not the fixture.
+const OTHER_DAP_IDENT: u32 = 0x0000_0D02;
+
+#[test]
+fn dap_ident_none_leaves_the_slot_list_as_it_is() {
+    let slots = setup().io_slots;
+    assert_eq!(apply_dap_ident(slots.clone(), None), Ok(slots));
+}
+
+#[test]
+fn dap_ident_changes_only_the_module_ident_of_slot_0() {
+    let slots = setup().io_slots;
+    assert!(slots.iter().all(|s| s.module_ident != OTHER_DAP_IDENT));
+    let chosen = apply_dap_ident(slots.clone(), Some(OTHER_DAP_IDENT)).expect("slot 0 present");
+    assert_eq!(chosen.len(), slots.len());
+    assert!(slots.iter().any(|s| s.slot == 0) && slots.iter().any(|s| s.slot != 0));
+    for (before, after) in slots.iter().zip(&chosen) {
+        if before.slot == 0 {
+            assert_eq!(after.module_ident, OTHER_DAP_IDENT);
+            let restored = profinet_rs::gsdml::IoSlot {
+                module_ident: before.module_ident,
+                ..after.clone()
+            };
+            assert_eq!(&restored, before, "only the module ident changes");
+        } else {
+            assert_eq!(after, before, "slots other than 0 are untouched");
+        }
+    }
+}
+
+#[test]
+fn dap_ident_without_slot_0_is_an_error() {
+    // The exclusion drops slot 0 of the demo device whole: its DAP and port
+    // submodules carry no IO data.
+    let trimmed = apply_zero_io_exclusion(setup().io_slots, true);
+    assert!(trimmed.iter().all(|s| s.slot != 0));
+    let err = apply_dap_ident(trimmed.clone(), Some(OTHER_DAP_IDENT)).unwrap_err();
+    assert!(err.contains("slot 0"), "{err}");
+    // Without an ident the list passes through as before.
+    assert_eq!(apply_dap_ident(trimmed.clone(), None), Ok(trimmed));
+}
+
+#[test]
+fn dap_ident_reaches_the_expected_submodule_block_of_slot_0_only() {
+    let full = setup();
+    let chosen = IocrSetup {
+        io_slots: apply_dap_ident(full.io_slots.clone(), Some(OTHER_DAP_IDENT))
+            .expect("slot 0 present"),
+        ..full.clone()
+    };
+    let before = expected_submodule_blocks(&full);
+    let after = expected_submodule_blocks(&chosen);
+    assert_eq!(before.len(), after.len());
+    // Slot 0's block comes first: BlockHeader 6, NumberOfAPIs 2, API 4,
+    // SlotNumber 2, then the ModuleIdentNumber.
+    const MODULE_IDENT_AT: usize = 6 + 2 + 4 + 2;
+    assert_eq!(be16(&after, 6 + 2 + 4), 0, "the first block is slot 0");
+    assert_eq!(
+        &after[MODULE_IDENT_AT..MODULE_IDENT_AT + 4],
+        &OTHER_DAP_IDENT.to_be_bytes()
+    );
+    let diff: Vec<usize> = (0..before.len())
+        .filter(|&i| before[i] != after[i])
+        .collect();
+    assert!(!diff.is_empty());
+    assert!(
+        diff.iter()
+            .all(|&i| (MODULE_IDENT_AT..MODULE_IDENT_AT + 4).contains(&i)),
+        "nothing outside slot 0's ModuleIdentNumber differs: {diff:?}"
     );
 }
 
