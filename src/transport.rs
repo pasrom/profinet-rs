@@ -50,6 +50,7 @@ pub const CONTROL_CMD_PRM_BEGIN: u16 = 0x0040;
 
 /// IOCRBlockRes block type (PNIOCRBlockRes.BLOCK_TYPE).
 pub const IOCR_BLOCK_RES: u16 = 0x8102;
+pub const ALARM_CR_BLOCK_RES: u16 = 0x8103;
 
 /// ModuleDiffBlock block type. The device returns it in the connect response to
 /// say what it really has in each slot, and who owns it.
@@ -349,6 +350,22 @@ pub fn parse_iocr_block_res(response_data: &[u8], iocr_type: u16) -> u16 {
     0
 }
 
+/// Walk the connect-response blocks for the AlarmCRBlockRes (0x8103) and
+/// return the device's LocalAlarmReference: block_header(6) ++
+/// AlarmCRType(2) ++ LocalAlarmReference(2) ++ MaxAlarmDataLength(2).
+pub fn parse_alarm_cr_block_res(response_data: &[u8]) -> Option<u16> {
+    let mut offset = 0usize;
+    while offset + 6 <= response_data.len() {
+        let block_type = rd_u16(response_data, offset, false);
+        let block_length = rd_u16(response_data, offset + 2, false);
+        if block_type == ALARM_CR_BLOCK_RES && offset + 12 <= response_data.len() {
+            return Some(rd_u16(response_data, offset + 8, false));
+        }
+        offset += 4 + block_length as usize;
+    }
+    None
+}
+
 /// One submodule as the device reported it in the ModuleDiffBlock: what is
 /// really plugged there, and what state the device gives it in this AR.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -515,6 +532,10 @@ pub struct ConnectResult {
     pub output_frame_id: u16,
     /// True if cyclic IO was established.
     pub has_cyclic: bool,
+    /// The device's LocalAlarmReference from the AlarmCRBlockRes: the
+    /// destination endpoint of every alarm PDU this controller sends,
+    /// including the acknowledgements. `None` if the response carried none.
+    pub device_alarm_ref: Option<u16>,
 }
 
 /// Format a non-zero NRD args_status as `0x........ (<decoded>)`, keeping the
@@ -583,6 +604,7 @@ pub fn parse_connect_response(
         input_frame_id,
         output_frame_id,
         has_cyclic: input_frame_id != 0 || output_frame_id != 0,
+        device_alarm_ref: parse_alarm_cr_block_res(&nrd.payload),
     })
 }
 
@@ -958,11 +980,20 @@ pub struct RpcConn {
     pub ar_uuid: [u8; 16],
     pub session_key: u16,
     sequence_number: u32,
+    /// SeqNumber of the next IODReadReq/IODWriteReq on this AR: counted per
+    /// record service and restarted with every new AR, unlike the RPC
+    /// `sequence_number`, which counts every datagram.
+    record_seq: u16,
+    /// PrmEnd was sent on the current AR: the parameterisation phase is over.
+    prm_ended: bool,
     timeout: Duration,
     /// Frame IDs assigned by the device in the connect response.
     pub input_frame_id: u16,
     pub output_frame_id: u16,
     connected: bool,
+    /// ARProperties bits added to the IO AR's (`connect`), e.g.
+    /// [`crate::connect::AR_PROPERTY_REJECT_DCP_SET`].
+    extra_ar_properties: u32,
 }
 
 impl RpcConn {
@@ -1037,16 +1068,25 @@ impl RpcConn {
             ar_uuid: random_bytes()?,
             session_key,
             sequence_number: 0,
+            record_seq: 0,
+            prm_ended: false,
             timeout,
             input_frame_id: 0,
             output_frame_id: 0,
             connected: false,
+            extra_ar_properties: 0,
         })
     }
 
     fn next_seq(&mut self) -> u32 {
         let seq = self.sequence_number;
         self.sequence_number += 1;
+        seq
+    }
+
+    fn next_record_seq(&mut self) -> u16 {
+        let seq = self.record_seq;
+        self.record_seq = seq.wrapping_add(1);
         seq
     }
 
@@ -1089,7 +1129,7 @@ impl RpcConn {
         setup: &IocrSetup,
     ) -> Result<ConnectResult, String> {
         let seq = self.next_seq();
-        let req = crate::connect::build_connect_request(
+        let req = crate::connect::build_connect_request_with_properties(
             &self.object_uuid,
             &rpc::IFACE_UUID_DEVICE,
             &self.activity_uuid,
@@ -1099,6 +1139,7 @@ impl RpcConn {
             cm_station_name,
             setup,
             seq,
+            crate::connect::AR_PROPERTIES_IOCAR | self.extra_ar_properties,
         );
         let resp = self.send_receive(&req)?;
         let result = parse_connect_response(&resp.payload, resp.is_little_endian)
@@ -1106,7 +1147,19 @@ impl RpcConn {
         self.input_frame_id = result.input_frame_id;
         self.output_frame_id = result.output_frame_id;
         self.connected = true;
+        self.record_seq = 0;
+        self.prm_ended = false;
         Ok(result)
+    }
+
+    /// Request the DCP Set lock (ARProperties.RejectDCPsetRequests) in the
+    /// next IO AR [`RpcConn::connect`] opens.
+    pub fn set_reject_dcp_set(&mut self, on: bool) {
+        if on {
+            self.extra_ar_properties |= crate::connect::AR_PROPERTY_REJECT_DCP_SET;
+        } else {
+            self.extra_ar_properties &= !crate::connect::AR_PROPERTY_REJECT_DCP_SET;
+        }
     }
 
     /// Establish a Device-Access AR for acyclic read/write only (`connect()`
@@ -1133,6 +1186,8 @@ impl RpcConn {
         parse_status_response(&resp.payload, resp.is_little_endian)
             .map_err(|e| format!("Failed to connect: {e}"))?;
         self.connected = true;
+        self.record_seq = 0;
+        self.prm_ended = false;
         Ok(())
     }
 
@@ -1167,15 +1222,65 @@ impl RpcConn {
     /// Send the PrmEnd control command ending the parameter phase
     /// (`prm_end` via `_send_control`), returning the response NRD payload.
     pub fn prm_end(&mut self) -> Result<Vec<u8>, String> {
-        self.send_control(BLOCK_IOD_CONTROL_PRM_END_REQ, CONTROL_CMD_PRM_END, &[])
-            .map_err(|e| format!("PrmEnd failed: {e}"))
+        let resp = self
+            .send_control(BLOCK_IOD_CONTROL_PRM_END_REQ, CONTROL_CMD_PRM_END, &[])
+            .map_err(|e| format!("PrmEnd failed: {e}"))?;
+        self.prm_ended = true;
+        Ok(resp)
+    }
+
+    /// Write records in the parameterisation phase of the AR, after
+    /// [`RpcConn::connect`] and before [`RpcConn::prm_end`], one after the
+    /// other in the given order. Entries are (idx, slot, subslot, data), as
+    /// [`RpcConn::write_multiple`] takes them.
+    ///
+    /// A refused write releases the AR, since the device would otherwise go
+    /// on with a configuration that is missing a record, and the error carries
+    /// the position of the write that failed. Refused outright, with nothing
+    /// sent and no position, when there is no AR or PrmEnd was already sent.
+    pub fn write_prm_records(
+        &mut self,
+        writes: &[(u16, u16, u16, &[u8])],
+    ) -> Result<(), (Option<usize>, String)> {
+        self.write_prm_records_with(writes, |conn, idx, slot, subslot, data| {
+            conn.write(idx, slot, subslot, data)
+        })
+    }
+
+    /// [`RpcConn::write_prm_records`] with each write issued through `write`,
+    /// so that a caller can pace the writes or retry a busy device; `write`
+    /// gets this connection and the entry's (idx, slot, subslot, data).
+    pub fn write_prm_records_with(
+        &mut self,
+        writes: &[(u16, u16, u16, &[u8])],
+        mut write: impl FnMut(&mut RpcConn, u16, u16, u16, &[u8]) -> Result<(), String>,
+    ) -> Result<(), (Option<usize>, String)> {
+        if !self.connected {
+            return Err((None, "Not connected".to_string()));
+        }
+        if self.prm_ended {
+            return Err((
+                None,
+                "the parameterisation phase ended with PrmEnd".to_string(),
+            ));
+        }
+        for (i, &(idx, slot, subslot, data)) in writes.iter().enumerate() {
+            if let Err(e) = write(self, idx, slot, subslot, data) {
+                self.release();
+                return Err((Some(i), e));
+            }
+        }
+        Ok(())
     }
 
     /// Send the PrmBegin control command starting (re-)parameterization
     /// (`prm_begin` via `_send_control`), returning the response NRD payload.
     pub fn prm_begin(&mut self) -> Result<Vec<u8>, String> {
-        self.send_control(BLOCK_PRM_BEGIN_REQ, CONTROL_CMD_PRM_BEGIN, &[])
-            .map_err(|e| format!("PrmBegin failed: {e}"))
+        let resp = self
+            .send_control(BLOCK_PRM_BEGIN_REQ, CONTROL_CMD_PRM_BEGIN, &[])
+            .map_err(|e| format!("PrmBegin failed: {e}"))?;
+        self.prm_ended = false;
+        Ok(resp)
     }
 
     /// Wait for the device's CControl ApplicationReady on the 34964 listener
@@ -1227,12 +1332,14 @@ impl RpcConn {
         length: u32,
     ) -> Result<Vec<u8>, String> {
         let seq = self.next_seq();
-        let req = rpc::read_record_request(
+        let record_seq = self.next_record_seq();
+        let req = rpc::read_record_request_seq(
             &self.object_uuid,
             &rpc::IFACE_UUID_DEVICE,
             &self.activity_uuid,
             &self.ar_uuid,
             seq,
+            record_seq,
             0,
             slot,
             subslot,
@@ -1391,12 +1498,14 @@ impl RpcConn {
     /// Write a data record via slot/subslot/index (`write()` with api=0).
     pub fn write(&mut self, idx: u16, slot: u16, subslot: u16, data: &[u8]) -> Result<(), String> {
         let seq = self.next_seq();
-        let req = rpc::write_record_request(
+        let record_seq = self.next_record_seq();
+        let req = rpc::write_record_request_seq(
             &self.object_uuid,
             &rpc::IFACE_UUID_DEVICE,
             &self.activity_uuid,
             &self.ar_uuid,
             seq,
+            record_seq,
             0,
             slot,
             subslot,
@@ -1422,12 +1531,14 @@ impl RpcConn {
             .map(|&(idx, slot, subslot, data)| (0u32, slot, subslot, idx, data))
             .collect();
         let seq = self.next_seq();
-        let req = rpc::write_multiple_request(
+        let record_seq = self.next_record_seq();
+        let req = rpc::write_multiple_request_seq(
             &self.object_uuid,
             &rpc::IFACE_UUID_DEVICE,
             &self.activity_uuid,
             &self.ar_uuid,
             seq,
+            record_seq,
             &entries,
         );
         let resp = self.send_receive(&req)?;
@@ -1726,6 +1837,66 @@ mod tests {
     }
 
     #[test]
+    fn connect_with_reject_dcp_set_sets_ar_properties_bit_27() {
+        let (mut conn, state) = scripted_conn();
+        let body = [iocr_block_res(1, 0xC001), iocr_block_res(2, 0xC000)].concat();
+        queue_ok(&state, &body);
+        let cm_mac = [0x00, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let setup = sample_setup();
+        conn.set_reject_dcp_set(true);
+        conn.connect(&cm_mac, b"tp", &setup).expect("connect");
+
+        let expected = crate::connect::build_connect_request_with_properties(
+            &conn.object_uuid,
+            &rpc::IFACE_UUID_DEVICE,
+            &conn.activity_uuid,
+            &conn.ar_uuid,
+            conn.session_key,
+            &cm_mac,
+            b"tp",
+            &setup,
+            0,
+            crate::connect::AR_PROPERTIES_IOCAR | crate::connect::AR_PROPERTY_REJECT_DCP_SET,
+        );
+        let sent = state.lock().unwrap().sent.clone();
+        assert_eq!(sent, vec![expected.clone()]);
+        // The plain request differs exactly in the ARProperties field.
+        let plain = crate::connect::build_connect_request(
+            &conn.object_uuid,
+            &rpc::IFACE_UUID_DEVICE,
+            &conn.activity_uuid,
+            &conn.ar_uuid,
+            conn.session_key,
+            &cm_mac,
+            b"tp",
+            &setup,
+            0,
+        );
+        // ARBlockReq after the RPC header (80) and the NRD header (20):
+        // BlockHeader 6, ARType 2, ARUUID 16, SessionKey 2, CMInitiatorMacAdd
+        // 6, CMInitiatorObjectUUID 16, then ARProperties at 148.
+        const AR_UUID_AT: usize = 100 + 6 + 2;
+        const AR_PROPERTIES_AT: usize = AR_UUID_AT + 16 + 2 + 6 + 16;
+        assert_eq!(&sent[0][AR_UUID_AT..AR_UUID_AT + 16], &conn.ar_uuid);
+        assert_eq!(
+            &sent[0][AR_PROPERTIES_AT..AR_PROPERTIES_AT + 4],
+            &[0x08, 0x00, 0x00, 0x11],
+            "RejectDCPsetRequests (bit 27) on top of the IOCAR properties"
+        );
+        assert_eq!(
+            &plain[AR_PROPERTIES_AT..AR_PROPERTIES_AT + 4],
+            &[0x00, 0x00, 0x00, 0x11]
+        );
+        let diff: Vec<usize> = (0..plain.len())
+            .filter(|&i| plain[i] != expected[i])
+            .collect();
+        assert_eq!(diff, [AR_PROPERTIES_AT], "nothing else differs");
+
+        conn.set_reject_dcp_set(false);
+        assert_eq!(conn.extra_ar_properties, 0);
+    }
+
+    #[test]
     fn connect_rejected_on_nonzero_pnio_status() {
         let (mut conn, state) = scripted_conn();
         queue_status(&state, 0x00B0_80DE, &[]);
@@ -1867,6 +2038,44 @@ mod tests {
     }
 
     #[test]
+    fn record_services_count_the_iod_seq_number_per_ar() {
+        // SeqNumber sits after the RPC header (80), the NRD header (20) and
+        // the IOD block header (6).
+        const SEQ_AT: usize = 106;
+        let seq_of = |req: &Vec<u8>| [req[SEQ_AT], req[SEQ_AT + 1]];
+        let (mut conn, state) = scripted_conn();
+        for _ in 0..3 {
+            queue_ok(&state, &[]);
+        }
+        queue_ok(&state, &iod_record(&[0xAA]));
+        conn.write(0x0064, 1, 1, &[0x01]).expect("write");
+        conn.write(0x0065, 1, 1, &[0x02]).expect("write");
+        conn.write_multiple(&[(0x0066, 1, 1, &[0x03][..])])
+            .expect("write multiple");
+        conn.read_raw(0x0064, 1, 1, 4).expect("read");
+        let sent = state.lock().unwrap().sent.clone();
+        let seqs: Vec<[u8; 2]> = sent.iter().map(seq_of).collect();
+        assert_eq!(
+            seqs,
+            [[0x00, 0x00], [0x00, 0x01], [0x00, 0x02], [0x00, 0x03]]
+        );
+        // Byte 0x0008 at SEQ_AT - 6 confirms the offset lands in an IODWriteReq.
+        assert_eq!(&sent[0][SEQ_AT - 6..SEQ_AT - 4], &[0x00, 0x08]);
+
+        // A new AR starts counting again.
+        queue_ok(
+            &state,
+            &[iocr_block_res(1, 0xC001), iocr_block_res(2, 0xC000)].concat(),
+        );
+        queue_ok(&state, &[]);
+        conn.connect(&[0u8; 6], b"tp", &sample_setup())
+            .expect("connect");
+        conn.write(0x0064, 1, 1, &[0x01]).expect("write");
+        let last = state.lock().unwrap().sent.last().cloned().unwrap();
+        assert_eq!(seq_of(&last), [0x00, 0x00]);
+    }
+
+    #[test]
     fn write_multiple_empty_is_noop() {
         let (mut conn, state) = scripted_conn();
         assert_eq!(conn.write_multiple(&[]).unwrap(), vec![]);
@@ -1953,6 +2162,136 @@ mod tests {
             )),
         );
         assert_eq!(sent[1], expected);
+    }
+
+    /// (packet type, opnum) of each request datagram: the RPC header carries
+    /// the packet type at 1 and the big-endian operation number at 68.
+    fn ops(sent: &[Vec<u8>]) -> Vec<(u8, u16)> {
+        sent.iter()
+            .map(|d| (d[1], u16::from_be_bytes([d[68], d[69]])))
+            .collect()
+    }
+
+    const PRM_WRITES: [(u16, u16, u16, &[u8]); 2] =
+        [(0x0064, 1, 1, &[0x01, 0x02]), (0x0065, 1, 1, &[0x03])];
+
+    fn connected_conn() -> (RpcConn, Arc<Mutex<ScriptState>>) {
+        let (mut conn, state) = scripted_conn();
+        let body = [iocr_block_res(1, 0xC001), iocr_block_res(2, 0xC000)].concat();
+        queue_ok(&state, &body);
+        conn.connect(&[0u8; 6], b"tp", &sample_setup()).unwrap();
+        (conn, state)
+    }
+
+    #[test]
+    fn prm_records_go_out_between_connect_and_prm_end_in_order() {
+        let (mut conn, state) = connected_conn();
+        queue_ok(&state, &[]);
+        queue_ok(&state, &[]);
+        conn.write_prm_records(&PRM_WRITES).expect("writes");
+        queue_ok(&state, &[]);
+        conn.prm_end().expect("prm_end");
+
+        let sent = state.lock().unwrap().sent.clone();
+        assert_eq!(
+            ops(&sent),
+            [
+                (PACKET_TYPE_REQUEST, rpc::CONNECT),
+                (PACKET_TYPE_REQUEST, rpc::WRITE),
+                (PACKET_TYPE_REQUEST, rpc::WRITE),
+                (PACKET_TYPE_REQUEST, rpc::CONTROL),
+            ]
+        );
+        // The writes are the given records, in the given order.
+        for (i, &(idx, slot, subslot, data)) in PRM_WRITES.iter().enumerate() {
+            let expected = rpc::write_record_request_seq(
+                &conn.object_uuid,
+                &rpc::IFACE_UUID_DEVICE,
+                &conn.activity_uuid,
+                &conn.ar_uuid,
+                1 + i as u32,
+                i as u16,
+                0,
+                slot,
+                subslot,
+                idx,
+                data,
+            );
+            assert_eq!(sent[1 + i], expected, "write {i}");
+        }
+
+        // The parameterisation phase is over: no further writes.
+        let before = state.lock().unwrap().sent.len();
+        assert!(conn.write_prm_records(&PRM_WRITES).is_err());
+        assert_eq!(state.lock().unwrap().sent.len(), before, "nothing sent");
+
+        // PrmBegin opens a new one.
+        queue_ok(&state, &[]);
+        conn.prm_begin().expect("prm_begin");
+        queue_ok(&state, &[]);
+        queue_ok(&state, &[]);
+        conn.write_prm_records(&PRM_WRITES)
+            .expect("writes after PrmBegin");
+    }
+
+    #[test]
+    fn a_refused_prm_record_releases_the_ar() {
+        let (mut conn, state) = connected_conn();
+        queue_ok(&state, &[]);
+        queue_status(&state, 0xDE80_B000, &[]);
+        let (at, err) = conn
+            .write_prm_records(&[PRM_WRITES[0], PRM_WRITES[1], PRM_WRITES[0]])
+            .unwrap_err();
+        assert_eq!(at, Some(1), "the second write was refused");
+        assert!(err.contains("PNIO error status"), "got {err}");
+        assert!(!conn.connected);
+        // Connect, two writes, then the Release; the third write never went out.
+        let sent = state.lock().unwrap().sent.clone();
+        assert_eq!(
+            ops(&sent),
+            [
+                (PACKET_TYPE_REQUEST, rpc::CONNECT),
+                (PACKET_TYPE_REQUEST, rpc::WRITE),
+                (PACKET_TYPE_REQUEST, rpc::WRITE),
+                (PACKET_TYPE_REQUEST, rpc::RELEASE),
+            ]
+        );
+    }
+
+    #[test]
+    fn prm_records_need_an_ar() {
+        let (mut conn, state) = scripted_conn();
+        let (at, _) = conn.write_prm_records(&PRM_WRITES).unwrap_err();
+        assert_eq!(at, None, "no record was refused, none was sent");
+        assert!(state.lock().unwrap().sent.is_empty());
+    }
+
+    #[test]
+    fn prm_records_go_through_the_callers_write() {
+        let (mut conn, state) = connected_conn();
+        let mut seen = Vec::new();
+        queue_ok(&state, &[]);
+        let (at, err) = conn
+            .write_prm_records_with(&PRM_WRITES, |c, idx, slot, subslot, data| {
+                seen.push(idx);
+                if idx == 0x0065 {
+                    return Err("given up".to_string());
+                }
+                c.write(idx, slot, subslot, data)
+            })
+            .unwrap_err();
+        assert_eq!(seen, [0x0064, 0x0065], "each record, in order");
+        assert_eq!((at, err.as_str()), (Some(1), "given up"));
+        assert!(!conn.connected, "a failed write releases the AR");
+        let sent = state.lock().unwrap().sent.clone();
+        assert_eq!(
+            ops(&sent),
+            [
+                (PACKET_TYPE_REQUEST, rpc::CONNECT),
+                (PACKET_TYPE_REQUEST, rpc::WRITE),
+                (PACKET_TYPE_REQUEST, rpc::RELEASE),
+            ]
+        );
     }
 
     // --- send_receive loop: skip / fault / reject / timeout ------------------

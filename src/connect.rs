@@ -21,6 +21,10 @@ pub const AR_TYPE_IOSAR: u16 = 0x0006; // IO Supervisor AR / DeviceAccess
 /// PrmServer=CM_Initiator(bit 4), plus DeviceAccess(bit 8) without IOCRs.
 pub const AR_PROPERTIES_IOCAR: u32 = 0x0000_0011;
 pub const AR_PROPERTIES_DEVICE_ACCESS: u32 = 0x0000_0111;
+/// ARProperties bit 27, RejectDCPsetRequests (IEC 61158-6-10): while the AR
+/// exists the device refuses every DCP Set except ControlOption Signal.
+/// Only a device that declares support for it accepts an AR with the bit.
+pub const AR_PROPERTY_REJECT_DCP_SET: u32 = 0x0800_0000;
 
 /// CMInitiatorObjectUUID: `RPCCon.local_object_uuid`, the fixed local object
 /// UUID OBJECT_UUID_PREFIX ++ 00 01 76 54 32 10.
@@ -226,6 +230,11 @@ pub fn iocr_block_req(iocr_type: u16, iocr_reference: u16, setup: &IocrSetup) ->
     out
 }
 
+/// The controller's LocalAlarmReference in the AlarmCRBlockReq of a Connect
+/// built by [`build_connect_request`]; alarms from the device carry it as
+/// their destination endpoint.
+pub const CONTROLLER_ALARM_REF: u16 = 1;
+
 /// AlarmCRBlockReq (0x0103) as `_build_alarm_cr_block`: 26 fixed bytes.
 /// `transport` 0=Layer2 (LT 0x8892) / 1=UDP (LT 0x0800), `priority` 0=low /
 /// 1=high; AlarmCRProperties packs them as (transport << 1) | priority.
@@ -345,17 +354,46 @@ pub fn build_connect_request(
     setup: &IocrSetup,
     seq: u32,
 ) -> Vec<u8> {
+    build_connect_request_with_properties(
+        object_uuid,
+        iface_uuid,
+        activity_uuid,
+        ar_uuid,
+        session_key,
+        cm_mac,
+        cm_station_name,
+        setup,
+        seq,
+        AR_PROPERTIES_IOCAR,
+    )
+}
+
+/// [`build_connect_request`] with the ARProperties given, e.g.
+/// `AR_PROPERTIES_IOCAR | AR_PROPERTY_REJECT_DCP_SET`.
+#[allow(clippy::too_many_arguments)]
+pub fn build_connect_request_with_properties(
+    object_uuid: &[u8; 16],
+    iface_uuid: &[u8; 16],
+    activity_uuid: &[u8; 16],
+    ar_uuid: &[u8; 16],
+    session_key: u16,
+    cm_mac: &[u8; 6],
+    cm_station_name: &[u8],
+    setup: &IocrSetup,
+    seq: u32,
+    ar_properties: u32,
+) -> Vec<u8> {
     let mut body = ar_block_req(
         AR_TYPE_IOCAR_SINGLE,
         ar_uuid,
         session_key,
         cm_mac,
-        AR_PROPERTIES_IOCAR,
+        ar_properties,
         cm_station_name,
     );
     body.extend_from_slice(&iocr_block_req(1, 1, setup)); // input IOCR
     body.extend_from_slice(&iocr_block_req(2, 2, setup)); // output IOCR
-    body.extend_from_slice(&alarm_cr_block(1, 0, 0));
+    body.extend_from_slice(&alarm_cr_block(CONTROLLER_ALARM_REF, 0, 0));
     body.extend_from_slice(&expected_submodule_blocks(setup));
     rpc::rpc_request(
         object_uuid,

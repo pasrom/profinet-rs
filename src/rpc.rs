@@ -119,14 +119,15 @@ fn read_request(
     ar_uuid: &[u8; 16],
     opnum: u16,
     seq: u32,
+    record_seq: u16,
     api: u32,
     slot: u16,
     subslot: u16,
     index: u16,
     length: u32,
 ) -> Vec<u8> {
-    let body = nrd(&crate::blocks::iod_read_request(
-        ar_uuid, api, slot, subslot, index, length,
+    let body = nrd(&crate::blocks::iod_read_request_seq(
+        ar_uuid, record_seq, api, slot, subslot, index, length,
     ));
     rpc_request(object_uuid, iface_uuid, activity_uuid, seq, opnum, &body)
 }
@@ -135,13 +136,47 @@ fn read_request(
 // inherent to the record layout rather than an API-design smell.
 #[allow(clippy::too_many_arguments)]
 /// Full READ request frame: IODReadReq record wrapped in NRD, framed by the
-/// RPC request header (as `RPCCon.read` composes it).
+/// RPC request header (as `RPCCon.read` composes it), with record SeqNumber 0.
 pub fn read_record_request(
     object_uuid: &[u8; 16],
     iface_uuid: &[u8; 16],
     activity_uuid: &[u8; 16],
     ar_uuid: &[u8; 16],
     seq: u32,
+    api: u32,
+    slot: u16,
+    subslot: u16,
+    index: u16,
+    length: u32,
+) -> Vec<u8> {
+    read_record_request_seq(
+        object_uuid,
+        iface_uuid,
+        activity_uuid,
+        ar_uuid,
+        seq,
+        0,
+        api,
+        slot,
+        subslot,
+        index,
+        length,
+    )
+}
+
+// The argument list mirrors the wire fields one-to-one, so the count is
+// inherent to the record layout rather than an API-design smell.
+#[allow(clippy::too_many_arguments)]
+/// [`read_record_request`] with an explicit IODReadReq SeqNumber
+/// (`record_seq`), which counts record services within an AR; `seq` is the
+/// RPC sequence number.
+pub fn read_record_request_seq(
+    object_uuid: &[u8; 16],
+    iface_uuid: &[u8; 16],
+    activity_uuid: &[u8; 16],
+    ar_uuid: &[u8; 16],
+    seq: u32,
+    record_seq: u16,
     api: u32,
     slot: u16,
     subslot: u16,
@@ -155,6 +190,7 @@ pub fn read_record_request(
         ar_uuid,
         READ,
         seq,
+        record_seq,
         api,
         slot,
         subslot,
@@ -189,6 +225,7 @@ pub fn read_record_implicit_request(
         &[0u8; 16],
         IMPLICIT_READ,
         seq,
+        0,
         api,
         slot,
         subslot,
@@ -201,7 +238,8 @@ pub fn read_record_implicit_request(
 // inherent to the record layout rather than an API-design smell.
 #[allow(clippy::too_many_arguments)]
 /// Full WRITE request frame: IODWriteReq record wrapped in NRD, framed by the
-/// RPC request header (as `RPCCon.write` composes it).
+/// RPC request header (as `RPCCon.write` composes it), with record
+/// SeqNumber 0.
 pub fn write_record_request(
     object_uuid: &[u8; 16],
     iface_uuid: &[u8; 16],
@@ -214,8 +252,41 @@ pub fn write_record_request(
     index: u16,
     payload: &[u8],
 ) -> Vec<u8> {
-    let body = nrd(&crate::blocks::iod_write_request(
-        ar_uuid, api, slot, subslot, index, payload,
+    write_record_request_seq(
+        object_uuid,
+        iface_uuid,
+        activity_uuid,
+        ar_uuid,
+        seq,
+        0,
+        api,
+        slot,
+        subslot,
+        index,
+        payload,
+    )
+}
+
+// The argument list mirrors the wire fields one-to-one, so the count is
+// inherent to the record layout rather than an API-design smell.
+#[allow(clippy::too_many_arguments)]
+/// [`write_record_request`] with an explicit IODWriteReq SeqNumber
+/// (`record_seq`), see [`read_record_request_seq`].
+pub fn write_record_request_seq(
+    object_uuid: &[u8; 16],
+    iface_uuid: &[u8; 16],
+    activity_uuid: &[u8; 16],
+    ar_uuid: &[u8; 16],
+    seq: u32,
+    record_seq: u16,
+    api: u32,
+    slot: u16,
+    subslot: u16,
+    index: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let body = nrd(&crate::blocks::iod_write_request_seq(
+        ar_uuid, record_seq, api, slot, subslot, index, payload,
     ));
     rpc_request(object_uuid, iface_uuid, activity_uuid, seq, WRITE, &body)
 }
@@ -232,9 +303,32 @@ pub fn write_multiple_request(
     seq: u32,
     writes: &[crate::blocks::MultiWrite],
 ) -> Vec<u8> {
-    let payload = crate::blocks::iod_write_multiple_payload(ar_uuid, 0, writes);
-    let body = nrd(&crate::blocks::iod_write_request(
+    write_multiple_request_seq(
+        object_uuid,
+        iface_uuid,
+        activity_uuid,
         ar_uuid,
+        seq,
+        0,
+        writes,
+    )
+}
+
+/// [`write_multiple_request`] with an explicit SeqNumber in the outer
+/// IODWriteReq header (`record_seq`), see [`read_record_request_seq`].
+pub fn write_multiple_request_seq(
+    object_uuid: &[u8; 16],
+    iface_uuid: &[u8; 16],
+    activity_uuid: &[u8; 16],
+    ar_uuid: &[u8; 16],
+    seq: u32,
+    record_seq: u16,
+    writes: &[crate::blocks::MultiWrite],
+) -> Vec<u8> {
+    let payload = crate::blocks::iod_write_multiple_payload(ar_uuid, 0, writes);
+    let body = nrd(&crate::blocks::iod_write_request_seq(
+        ar_uuid,
+        record_seq,
         0xFFFF_FFFF,
         0xFFFF,
         0xFFFF,

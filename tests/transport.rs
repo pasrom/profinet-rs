@@ -498,3 +498,24 @@ fn ccontrol_response_echoes_the_requested_ndr_capacity() {
         assert_eq!(resp[2], 0x0A, "{name}: flags1");
     }
 }
+
+#[test]
+fn alarm_cr_block_res_gives_the_device_alarm_reference() {
+    // IOCRBlockRes (input, ref 1, frame 0x8001) followed by AlarmCRBlockRes:
+    // header(6) ++ AlarmCRType 1 ++ LocalAlarmReference 0x0003 ++
+    // MaxAlarmDataLength 200.
+    let mut blocks = vec![
+        0x81, 0x02, 0x00, 0x08, 0x01, 0x00, 0x00, 0x01, 0x00, 0x01, 0x80, 0x01,
+    ];
+    blocks.extend_from_slice(&[
+        0x81, 0x03, 0x00, 0x08, 0x01, 0x00, 0x00, 0x01, 0x00, 0x03, 0x00, 0xC8,
+    ]);
+    assert_eq!(
+        profinet_rs::transport::parse_alarm_cr_block_res(&blocks),
+        Some(3)
+    );
+    assert_eq!(
+        profinet_rs::transport::parse_alarm_cr_block_res(&blocks[..12]),
+        None
+    );
+}
