@@ -3141,7 +3141,7 @@ fn host_unix_us() -> u128 {
 /// contract and the `--json` answers of the DCP commands. A consumer that
 /// understands a different one must refuse rather than misread: the two
 /// programs ship separately and can drift apart.
-const SERVE_PROTO: u32 = 10;
+const SERVE_PROTO: u32 = 11;
 
 /// One parsed request from the caller.
 #[derive(Debug, PartialEq, Eq)]
@@ -5926,7 +5926,7 @@ mod tests {
         const MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
         assert_eq!(
             result_line(DcpAction::SetName, &MAC, &SetAnswer::Done),
-            r#"{"proto":10,"type":"result","action":"set_name","mac":"02:00:00:00:00:01","ok":true}"#
+            r#"{"proto":11,"type":"result","action":"set_name","mac":"02:00:00:00:00:01","ok":true}"#
         );
         assert_eq!(
             result_line(
@@ -5937,7 +5937,7 @@ mod tests {
                     text: "Set not possible".into()
                 }
             ),
-            r#"{"proto":10,"type":"result","action":"set_ip","mac":"02:00:00:00:00:01","ok":false,"error":"refused","dcp_error":5,"detail":"Set not possible"}"#
+            r#"{"proto":11,"type":"result","action":"set_ip","mac":"02:00:00:00:00:01","ok":false,"error":"refused","dcp_error":5,"detail":"Set not possible"}"#
         );
         assert_eq!(
             result_line(
@@ -5948,19 +5948,19 @@ mod tests {
                     text: "unsupported".into()
                 }
             ),
-            r#"{"proto":10,"type":"result","action":"reset","mac":"02:00:00:00:00:01","ok":false,"error":"refused","detail":"unsupported"}"#
+            r#"{"proto":11,"type":"result","action":"reset","mac":"02:00:00:00:00:01","ok":false,"error":"refused","detail":"unsupported"}"#
         );
         assert_eq!(
             result_line(DcpAction::FactoryReset, &MAC, &SetAnswer::Done),
-            r#"{"proto":10,"type":"result","action":"factory_reset","mac":"02:00:00:00:00:01","ok":true}"#
+            r#"{"proto":11,"type":"result","action":"factory_reset","mac":"02:00:00:00:00:01","ok":true}"#
         );
         assert_eq!(
             result_line(DcpAction::Signal, &MAC, &SetAnswer::Timeout),
-            r#"{"proto":10,"type":"result","action":"signal","mac":"02:00:00:00:00:01","ok":false,"error":"timeout"}"#
+            r#"{"proto":11,"type":"result","action":"signal","mac":"02:00:00:00:00:01","ok":false,"error":"timeout"}"#
         );
         assert_eq!(
             devices_line("en8", &[]),
-            r#"{"proto":10,"type":"devices","iface":"en8","devices":[]}"#
+            r#"{"proto":11,"type":"devices","iface":"en8","devices":[]}"#
         );
         let device = dcp::DcpDevice {
             mac: MAC,
@@ -5977,7 +5977,7 @@ mod tests {
         assert_eq!(
             devices_line("en8", std::slice::from_ref(&device)),
             format!(
-                r#"{{"proto":10,"type":"devices","iface":"en8","devices":[{{"mac":"02:00:00:00:00:01","name":"dev","device_type":"io","ip":"192.168.0.2","netmask":"255.255.255.0","gateway":"0.0.0.0","ip_block_info":129,"vendor_id":42,"vendor_name":"{}","device_id":257,"role":1}}]}}"#,
+                r#"{{"proto":11,"type":"devices","iface":"en8","devices":[{{"mac":"02:00:00:00:00:01","name":"dev","device_type":"io","ip":"192.168.0.2","netmask":"255.255.255.0","gateway":"0.0.0.0","ip_block_info":129,"vendor_id":42,"vendor_name":"{}","device_id":257,"role":1}}]}}"#,
                 profinet_rs::vendors::get_vendor_name(0x002A)
             )
         );
@@ -6019,7 +6019,7 @@ mod tests {
         assert_eq!(
             hello_line("demo", true, 30, false, 6),
             format!(
-                r#"{{"proto":10,"type":"hello","version":"{}","station":"demo","read_only":true,"gap_ms":30,"cyclic":false,"allow_mask":6}}"#,
+                r#"{{"proto":11,"type":"hello","version":"{}","station":"demo","read_only":true,"gap_ms":30,"cyclic":false,"allow_mask":6}}"#,
                 env!("CARGO_PKG_VERSION")
             )
         );
