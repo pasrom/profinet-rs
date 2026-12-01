@@ -518,7 +518,10 @@ impl Shared {
                 if is_good != was_good {
                     status_changes.push((obj.slot, obj.subslot, iops));
                 }
-                if is_good && want_data {
+                // A submodule without IO data (NO_IO) is an input object of
+                // length 0 for its IOPS alone: its status counts, but there is
+                // no data to deliver.
+                if is_good && want_data && obj.data_length > 0 {
                     updates.push((obj.slot, obj.subslot, obj_data.clone()));
                 }
                 input_data.insert(
@@ -983,6 +986,8 @@ impl CyclicController {
 
     /// Register the callback for input data updates, invoked from the RX
     /// thread as `callback(slot, subslot, data)` per received data object.
+    /// Objects of length 0 (submodules without IO data) are not delivered;
+    /// their IOPS still reaches [`CyclicController::on_input_status`].
     pub fn on_input<F: Fn(u16, u16, &[u8]) + Send + Sync + 'static>(&self, callback: F) {
         plock(&self.shared.callbacks).on_input_data = Some(Arc::new(callback));
     }

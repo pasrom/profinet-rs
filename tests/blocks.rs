@@ -11,7 +11,7 @@ use profinet_rs::blocks::{
     iod_write_multiple_payload, parse_write_multiple_response, MultiWrite, WriteMultipleResult,
     IOD_WRITE_MULTIPLE_INDEX, IOD_WRITE_REQUEST_HEADER,
 };
-use profinet_rs::connect::{expected_submodule_block, IocrSetup};
+use profinet_rs::connect::{expected_submodule_blocks, IocrSetup};
 use profinet_rs::gsdml::IoSlot;
 use profinet_rs::im::{
     align4, parse_block_header, parse_multiple_block_header, parse_pd_interface_data_real,
@@ -702,7 +702,7 @@ fn write_multiple_build_empty() {
 }
 
 // ---------------------------------------------------------------------------
-// TestExpectedSubmodule* (against expected_submodule_block; the Rust builder
+// TestExpectedSubmodule* (against expected_submodule_blocks; the Rust builder
 // derives the submodule type and data descriptions from the IoSlot lengths,
 // so the per-class to_bytes tests are asserted on the produced block layout)
 // ---------------------------------------------------------------------------
@@ -756,7 +756,7 @@ fn first_submodule(block: &[u8]) -> (u16, Vec<(u16, u16, u8, u8)>) {
 // test_to_bytes_produces_valid_header + test_block_type_constant
 #[test]
 fn expected_submodule_block_header() {
-    let data = expected_submodule_block(&setup_with(vec![slot(0, 1, 0, 0)]));
+    let data = expected_submodule_blocks(&setup_with(vec![slot(0, 1, 0, 0)]));
     assert_eq!(be16(&data, 0), 0x0104);
     assert_eq!(data[4], 1); // version high
     assert_eq!(data[5], 0); // version low
@@ -768,7 +768,7 @@ fn expected_submodule_block_header() {
 // data_length=0 (per p-net reference).
 #[test]
 fn expected_submodule_no_io() {
-    let data = expected_submodule_block(&setup_with(vec![slot(0, 1, 0, 0)]));
+    let data = expected_submodule_blocks(&setup_with(vec![slot(0, 1, 0, 0)]));
     let (properties, dds) = first_submodule(&data);
     assert_eq!(properties, 0); // NO_IO
     assert_eq!(dds, vec![(1, 0, 1, 1)]); // Input, length 0
@@ -778,7 +778,7 @@ fn expected_submodule_no_io() {
 // TestExpectedSubmoduleDataDescription::test_to_bytes (6-byte HHBB layout)
 #[test]
 fn expected_submodule_input() {
-    let data = expected_submodule_block(&setup_with(vec![slot(0, 1, 10, 0)]));
+    let data = expected_submodule_blocks(&setup_with(vec![slot(0, 1, 10, 0)]));
     let (properties, dds) = first_submodule(&data);
     assert_eq!(properties, 1); // INPUT
     assert_eq!(dds, vec![(1, 10, 1, 1)]);
@@ -787,7 +787,7 @@ fn expected_submodule_input() {
 // test_add_submodule_output + test_submodule_type_output
 #[test]
 fn expected_submodule_output() {
-    let data = expected_submodule_block(&setup_with(vec![slot(0, 1, 0, 8)]));
+    let data = expected_submodule_blocks(&setup_with(vec![slot(0, 1, 0, 8)]));
     let (properties, dds) = first_submodule(&data);
     assert_eq!(properties, 2); // OUTPUT
     assert_eq!(dds, vec![(2, 8, 1, 1)]);
@@ -796,7 +796,7 @@ fn expected_submodule_output() {
 // test_add_submodule_input_output + test_submodule_type_input_output
 #[test]
 fn expected_submodule_input_output() {
-    let data = expected_submodule_block(&setup_with(vec![slot(0, 1, 10, 8)]));
+    let data = expected_submodule_blocks(&setup_with(vec![slot(0, 1, 10, 8)]));
     let (properties, dds) = first_submodule(&data);
     assert_eq!(properties, 3); // INPUT_OUTPUT
     assert_eq!(dds, vec![(1, 10, 1, 1), (2, 8, 1, 1)]);
@@ -805,23 +805,31 @@ fn expected_submodule_input_output() {
 // test_add_same_api_slot: submodules on the same slot share one API entry.
 #[test]
 fn expected_submodule_same_slot_reuses_entry() {
-    let data = expected_submodule_block(&setup_with(vec![slot(0, 1, 0, 0), slot(0, 0x8000, 0, 0)]));
+    let data =
+        expected_submodule_blocks(&setup_with(vec![slot(0, 1, 0, 0), slot(0, 0x8000, 0, 0)]));
     assert_eq!(be16(&data, 6), 1); // NumberOfAPIs
     assert_eq!(be16(&data, 20), 2); // NumberOfSubmodules in the entry
 }
 
-// test_add_different_slot: different slots get separate API entries.
+// Different slots get separate blocks, each with one API entry for its slot
+// (the Python original puts them as separate API entries into one block).
 #[test]
-fn expected_submodule_different_slots_separate_entries() {
-    let data = expected_submodule_block(&setup_with(vec![slot(0, 1, 0, 0), slot(1, 1, 0, 0)]));
-    assert_eq!(be16(&data, 6), 2); // NumberOfAPIs
+fn expected_submodule_different_slots_separate_blocks() {
+    let data = expected_submodule_blocks(&setup_with(vec![slot(0, 1, 0, 0), slot(1, 1, 0, 0)]));
+    let first_len = 4 + be16(&data, 2) as usize;
+    assert_eq!(be16(&data, 6), 1); // NumberOfAPIs of the first block
+    assert_eq!(be16(&data, 12), 0); // its slot
+    assert_eq!(be16(&data, first_len), 0x0104); // second block
+    assert_eq!(be16(&data, first_len + 6), 1);
+    assert_eq!(be16(&data, first_len + 12), 1); // its slot
+    assert_eq!(data.len(), 2 * first_len);
 }
 
 // TestExpectedSubmoduleAPI::test_to_bytes: the API entry header is
 // API(4) + slot(2) + module_ident(4) + module_properties(2) + count(2) = 14.
 #[test]
 fn expected_submodule_api_entry_layout() {
-    let data = expected_submodule_block(&setup_with(vec![slot(3, 1, 0, 0)]));
+    let data = expected_submodule_blocks(&setup_with(vec![slot(3, 1, 0, 0)]));
     assert_eq!(be32(&data, 8), 0); // API
     assert_eq!(be16(&data, 12), 3); // slot number
     assert_eq!(be32(&data, 14), 0x00010001); // module ident

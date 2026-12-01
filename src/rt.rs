@@ -291,16 +291,18 @@ impl CyclicDataBuilder {
     }
 
     /// Set Consumer Status (IOCS) for a slot/subslot (objects that carry one);
-    /// unknown slot/subslot is silently ignored.
+    /// unknown slot/subslot is silently ignored. An input/output submodule has
+    /// two objects in the output IOCR, its data object first and its IOCS
+    /// after, so the lookup matches IOCS objects only.
     pub fn set_iocs(&mut self, slot: u16, subslot: u16, status: u8) {
-        for obj in &self.config.objects {
-            if obj.slot == slot && obj.subslot == subslot {
-                if let Some(off) = obj.iocs_offset {
-                    self.write_buffer[off] = status;
-                    self.dirty = true;
-                }
-                return;
-            }
+        let off = self
+            .config
+            .objects
+            .iter()
+            .find_map(|o| (o.slot == slot && o.subslot == subslot).then_some(o.iocs_offset)?);
+        if let Some(off) = off {
+            self.write_buffer[off] = status;
+            self.dirty = true;
         }
     }
 
@@ -360,12 +362,16 @@ impl CyclicDataBuilder {
     }
 }
 
+use crate::connect::{in_input_cr, in_output_cr};
+
 /// Build the (input, output) [`IocrConfig`] pair for the cyclic controller
 /// from slot definitions, as `build_iocr_configs`: frame offsets match what
-/// the connect IOCR blocks describe, including IOCS entries for submodules
-/// without data in each direction. The output IOCR gets IOCS-only objects
-/// (data_length 0) for input-only submodules so `set_all_iocs` can
-/// acknowledge received input (PROTO-2/3).
+/// the connect IOCR blocks describe, including the IOCS entries. The output
+/// IOCR gets an IOCS-only object (data_length 0) for every submodule in the
+/// Input CR (see [`crate::connect`]'s placement rule: inputs, input/outputs
+/// and submodules without IO data) so `set_all_iocs` can acknowledge received
+/// input (PROTO-2/3). An input/output submodule therefore has two objects in
+/// the output IOCR, its data object and its IOCS.
 pub fn build_iocr_configs(
     slots: &[crate::gsdml::IoSlot],
     input_frame_id: u16,
@@ -377,25 +383,21 @@ pub fn build_iocr_configs(
     // --- Input IOCR: device -> controller ---
     let mut input_objects = Vec::new();
     let mut frame_offset = 0usize;
-    for s in slots {
-        if s.input_length > 0 {
-            input_objects.push(IoDataObject {
-                slot: s.slot,
-                subslot: s.subslot,
-                frame_offset,
-                data_length: s.input_length,
-                iops_offset: frame_offset + s.input_length,
-                iocs_offset: None,
-            });
-            frame_offset += s.input_length + 1; // data + IOPS byte
-        }
+    // Submodules without IO data count as input of length 0 (just the IOPS),
+    // see connect::in_input_cr.
+    for s in slots.iter().filter(|s| in_input_cr(s)) {
+        input_objects.push(IoDataObject {
+            slot: s.slot,
+            subslot: s.subslot,
+            frame_offset,
+            data_length: s.input_length,
+            iops_offset: frame_offset + s.input_length,
+            iocs_offset: None,
+        });
+        frame_offset += s.input_length + 1; // data + IOPS byte
     }
-    // IOCS entries for slots with no input data
-    for s in slots {
-        if s.input_length == 0 {
-            frame_offset += 1;
-        }
-    }
+    // The device's IOCS for the submodules with output data
+    frame_offset += slots.iter().filter(|s| in_output_cr(s)).count();
     let input_iocr = IocrConfig {
         iocr_type: IOCR_TYPE_INPUT,
         iocr_reference: 1,
@@ -411,33 +413,29 @@ pub fn build_iocr_configs(
     // --- Output IOCR: controller -> device ---
     let mut output_objects = Vec::new();
     let mut frame_offset = 0usize;
-    for s in slots {
-        if s.output_length > 0 {
-            output_objects.push(IoDataObject {
-                slot: s.slot,
-                subslot: s.subslot,
-                frame_offset,
-                data_length: s.output_length,
-                iops_offset: frame_offset + s.output_length,
-                iocs_offset: None,
-            });
-            frame_offset += s.output_length + 1; // data + IOPS byte
-        }
+    for s in slots.iter().filter(|s| in_output_cr(s)) {
+        output_objects.push(IoDataObject {
+            slot: s.slot,
+            subslot: s.subslot,
+            frame_offset,
+            data_length: s.output_length,
+            iops_offset: frame_offset + s.output_length,
+            iocs_offset: None,
+        });
+        frame_offset += s.output_length + 1; // data + IOPS byte
     }
-    // IOCS entries for slots with no output data (PROTO-2/3 fix): the
+    // IOCS entries for every submodule in the Input CR (PROTO-2/3 fix): the
     // controller sets their IOCS to GOOD to acknowledge the device's input.
-    for s in slots {
-        if s.output_length == 0 {
-            output_objects.push(IoDataObject {
-                slot: s.slot,
-                subslot: s.subslot,
-                frame_offset,
-                data_length: 0,
-                iops_offset: 0,
-                iocs_offset: Some(frame_offset),
-            });
-            frame_offset += 1;
-        }
+    for s in slots.iter().filter(|s| in_input_cr(s)) {
+        output_objects.push(IoDataObject {
+            slot: s.slot,
+            subslot: s.subslot,
+            frame_offset,
+            data_length: 0,
+            iops_offset: 0,
+            iocs_offset: Some(frame_offset),
+        });
+        frame_offset += 1;
     }
     let output_iocr = IocrConfig {
         iocr_type: IOCR_TYPE_OUTPUT,
