@@ -56,6 +56,10 @@ fn plock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Number of STOP frames to send during graceful shutdown.
 pub const STOP_FRAME_COUNT: usize = 3;
 
+/// RUN frames carrying the safe image that precede the STOP frames, when a
+/// safe image is registered.
+const SAFE_RUN_FRAME_COUNT: usize = 3;
+
 /// State machine for the cyclic controller.
 ///
 /// State transitions:
@@ -658,23 +662,35 @@ impl Shared {
         }
     }
 
-    /// Send frames with ProviderRun=STOP before shutting down, as
+    /// Send the last frames of the exchange: the registered safe image in
+    /// normal RUN frames, then frames with ProviderRun=STOP, as
     /// `_send_stop_frames`. Runs on the caller's thread after the TX thread
     /// has exited and handed its socket back.
-    fn send_stop_frames(&self, sock: &mut RawSocket) {
+    ///
+    /// The RUN frames come first because a STOP frame says the provider is no
+    /// longer running, so what a device does with the data in it is not ours
+    /// to rely on. Only a RUN frame hands over the safe image as process data.
+    ///
+    /// A failed send does not end the sequence: one transient error must not
+    /// cost the device the frames that follow.
+    fn send_shutdown_frames(&self, mut send: impl FnMut(&[u8]) -> Result<(), String>) {
         // DATA_STATUS_PROVIDER_RUN is NOT set = STOP
         let stop_status = DATA_STATUS_VALID | DATA_STATUS_STATION_OK | DATA_STATUS_STATE;
         let cycle_time = Duration::from_micros(self.output_iocr.cycle_time_us());
+        let run_frames = if plock(&self.safe_output).is_some() {
+            SAFE_RUN_FRAME_COUNT
+        } else {
+            0
+        };
 
-        for i in 0..STOP_FRAME_COUNT {
-            plock(&self.output_builder).swap();
-            let frame = self.next_output_frame(Some(stop_status));
-            if sock.send(&frame).is_err() {
-                break;
-            }
-            plock(&self.stats).frames_sent += 1;
-            if i < STOP_FRAME_COUNT - 1 {
+        for i in 0..run_frames + STOP_FRAME_COUNT {
+            if i > 0 {
                 thread::sleep(cycle_time);
+            }
+            let frame = self.next_output_frame((i >= run_frames).then_some(stop_status));
+            match send(&frame) {
+                Ok(()) => plock(&self.stats).frames_sent += 1,
+                Err(e) => self.emit_error(&format!("TX error during stop: {e}")),
             }
         }
     }
@@ -1144,9 +1160,9 @@ impl CyclicController {
     /// Register the safe output image (typically an all-zero control
     /// byte). Every stop path — [`CyclicController::stop`],
     /// [`CyclicController::stop_safe`], and the panic-unwind `Drop` — forces
-    /// this image into the frame buffer BEFORE the STOP frames go out, so a
-    /// stop can never latch a stale unsafe byte on the device (a device holds
-    /// the last output state it received).
+    /// this image into the frame buffer and sends it in RUN frames BEFORE the
+    /// STOP frames go out, so a stop can never latch a stale unsafe byte on
+    /// the device (a device holds the last output state it received).
     pub fn set_safe_output(&self, slot: u16, subslot: u16, data: &[u8]) {
         *plock(&self.shared.safe_output) = Some((slot, subslot, data.to_vec()));
     }
@@ -1161,10 +1177,11 @@ impl CyclicController {
 
     /// Stop cyclic exchange gracefully, in the reference's BUG-1 order:
     /// signal the threads to exit, join the TX thread and take back its
-    /// socket, send the STOP frames (ProviderRun cleared) on it, then join
-    /// the RX thread. Bench-validated. Applies the registered safe output
-    /// image (see [`CyclicController::set_safe_output`]) before anything
-    /// else, even when not running.
+    /// socket, send the safe image in RUN frames and then the STOP frames
+    /// (ProviderRun cleared) on it, then join the RX thread. Applies the
+    /// registered safe output image (see
+    /// [`CyclicController::set_safe_output`]) before anything else, even when
+    /// not running.
     pub fn stop(&mut self) {
         self.shared.apply_safe_output();
         if !self.shared.running.load(Ordering::SeqCst) {
@@ -1181,7 +1198,7 @@ impl CyclicController {
         // counter mutation.
         if let Some(handle) = self.tx_thread.take() {
             if let Ok(mut sock) = handle.join() {
-                self.shared.send_stop_frames(&mut sock);
+                self.shared.send_shutdown_frames(|frame| sock.send(frame));
             }
         }
 
@@ -1735,6 +1752,45 @@ mod tests {
         c.set_output_data(1, 1, &[0x00; 4]).unwrap();
         c.stop_safe(1, 1, &[0x00; 4]);
         assert_eq!(send_bytes(&c), [0x00; 4]);
+    }
+
+    /// (first data byte, ProviderRun set) of every frame of a shutdown whose
+    /// sends all return `outcome`.
+    fn shutdown_frames(c: &CyclicController, outcome: Result<(), String>) -> Vec<(u8, bool)> {
+        let mut seen = Vec::new();
+        c.shared.send_shutdown_frames(|frame| {
+            // Ethernet header with the VLAN tag (18), then the RT frame.
+            let rt = RtFrame::from_bytes(&frame[18..]).unwrap();
+            seen.push((
+                rt.payload[0],
+                rt.data_status & DATA_STATUS_PROVIDER_RUN != 0,
+            ));
+            outcome.clone()
+        });
+        seen
+    }
+
+    #[test]
+    fn a_stop_sends_the_safe_image_in_run_frames_before_the_stop_frames() {
+        let c = controller();
+        c.set_safe_output(1, 1, &[0; 4]);
+        c.set_output_data(1, 1, &[1; 4]).unwrap();
+        c.shared.apply_safe_output();
+        let mut expected = vec![(0, true); SAFE_RUN_FRAME_COUNT];
+        expected.extend(vec![(0, false); STOP_FRAME_COUNT]);
+        assert_eq!(shutdown_frames(&c, Ok(())), expected);
+        // A failing send costs its own frame, not the rest of the sequence.
+        assert_eq!(shutdown_frames(&c, Err("busy".to_string())), expected);
+    }
+
+    #[test]
+    fn a_stop_without_a_safe_image_sends_only_stop_frames() {
+        let c = controller();
+        c.set_output_data(1, 1, &[1; 4]).unwrap();
+        assert_eq!(
+            shutdown_frames(&c, Ok(())),
+            vec![(1, false); STOP_FRAME_COUNT]
+        );
     }
 
     #[test]
