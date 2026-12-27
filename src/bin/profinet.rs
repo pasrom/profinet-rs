@@ -14,9 +14,10 @@
 //!   profinet -i en8 read my-device --slot 0 --subslot 1 --index 0xAFF0
 //!   profinet -i en8 cyclic my-device --gsdml dev.xml --cycle-ms 32
 
+use std::collections::VecDeque;
 use std::process::exit;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::mpsc;
+use std::sync::{mpsc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -1895,11 +1896,182 @@ fn be_u16(d: &[u8], off: usize) -> u16 {
 
 /// Write one NDJSON line and flush, so a parent process reading the pipe sees
 /// it immediately.
+///
+/// Inside `serve` the line goes through [`OUTPUT`] and this never blocks;
+/// every other command writes directly.
 fn emit(line: &str) {
-    use std::io::Write;
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{line}");
-    let _ = out.flush();
+    match OUTPUT.get() {
+        Some(queue) => queue.push(line.to_string()),
+        None => {
+            let _ = write_line(&mut std::io::stdout().lock(), line);
+        }
+    }
+}
+
+/// [`emit`] for the lines that arrive at cycle rate and supersede each other.
+/// They are the ones given up when the caller does not keep up, and `line` is
+/// then not even built.
+fn emit_stream(line: impl FnOnce() -> String) {
+    match OUTPUT.get() {
+        Some(queue) => queue.push_stream(line),
+        None => emit(&line()),
+    }
+}
+
+fn write_line(out: &mut impl std::io::Write, line: &str) -> std::io::Result<()> {
+    writeln!(out, "{line}")?;
+    out.flush()
+}
+
+/// The lines `serve` still has to write, drained by a thread of its own.
+///
+/// A caller that stops reading fills the pipe, and a write to it then blocks
+/// for as long as the caller likes. On the command loop that would suspend the
+/// dead-man and the signal check while the transmit thread goes on sending the
+/// last commanded output, so nothing on the control path may write to stdout.
+static OUTPUT: OnceLock<OutputQueue> = OnceLock::new();
+
+/// Lines waiting beyond which cycle-rate lines are dropped.
+const OUTPUT_STREAM_LIMIT: usize = 4096;
+/// Lines waiting beyond which the caller counts as gone, which ends the
+/// session: from here on answers would be lost, not only samples.
+const OUTPUT_STALL_LIMIT: usize = 8192;
+/// How long one line may take to write before the caller counts as gone. The
+/// line count alone would take many minutes to say so in a quiet session.
+const OUTPUT_STALL_TIMEOUT: Duration = Duration::from_secs(5);
+/// Room above [`OUTPUT_STALL_LIMIT`] for the lines of the shutdown itself.
+const OUTPUT_HARD_LIMIT: usize = OUTPUT_STALL_LIMIT + 256;
+/// How long the exit waits for the last lines to reach the caller.
+const OUTPUT_FLUSH_TIMEOUT: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+struct OutputQueue {
+    state: Mutex<OutputState>,
+    /// A line arrived while the writer had nothing to do.
+    ready: Condvar,
+    /// The writer has nothing left to do.
+    drained: Condvar,
+}
+
+#[derive(Default)]
+struct OutputState {
+    lines: VecDeque<String>,
+    /// Since when a line taken off the queue is being written.
+    writing: Option<Instant>,
+    /// Cycle-rate lines dropped since the last one that was queued.
+    dropped: u64,
+    stalled: bool,
+}
+
+impl OutputQueue {
+    fn lock(&self) -> MutexGuard<'_, OutputState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Queue a cycle-rate line, or count it as dropped without building it.
+    fn push_stream(&self, line: impl FnOnce() -> String) {
+        {
+            let mut state = self.lock();
+            if state.lines.len() >= OUTPUT_STREAM_LIMIT {
+                state.dropped += 1;
+                return;
+            }
+        }
+        self.push(line());
+    }
+
+    fn push(&self, line: String) {
+        let mut state = self.lock();
+        if state.lines.len() >= OUTPUT_STALL_LIMIT {
+            state.stalled = true;
+            if state.lines.len() >= OUTPUT_HARD_LIMIT {
+                return;
+            }
+        }
+        let writer_waits = state.writing.is_none() && state.lines.is_empty();
+        // Said where the gap is, so the caller can place it in the stream.
+        let dropped = std::mem::take(&mut state.dropped);
+        if dropped > 0 {
+            state.lines.push_back(warning_line(
+                "output_dropped",
+                &format!("{dropped} cyclic lines dropped: stdout is not read fast enough"),
+            ));
+        }
+        state.lines.push_back(line);
+        drop(state);
+        if writer_waits {
+            self.ready.notify_one();
+        }
+    }
+
+    /// Whether the caller is gone: it closed the pipe, has not taken a line for
+    /// [`OUTPUT_STALL_TIMEOUT`], or let more than the cycle-rate lines pile up.
+    fn stalled(&self) -> bool {
+        let state = self.lock();
+        state.stalled
+            || state
+                .writing
+                .is_some_and(|since| since.elapsed() >= OUTPUT_STALL_TIMEOUT)
+    }
+
+    /// Write queued lines to `out`, for as long as the process lives.
+    fn drain(&self, mut out: impl std::io::Write) {
+        loop {
+            let line = {
+                let mut state = self.lock();
+                state.writing = None;
+                if state.lines.is_empty() {
+                    self.drained.notify_all();
+                }
+                loop {
+                    if let Some(line) = state.lines.pop_front() {
+                        state.writing = Some(Instant::now());
+                        break line;
+                    }
+                    state = self
+                        .ready
+                        .wait(state)
+                        .unwrap_or_else(PoisonError::into_inner);
+                }
+            };
+            if write_line(&mut out, &line).is_err() {
+                self.lock().stalled = true;
+            }
+        }
+    }
+
+    /// Wait until every queued line is written, `timeout` at most.
+    fn flush(&self, timeout: Duration) -> bool {
+        let (_state, waited) = self
+            .drained
+            .wait_timeout_while(self.lock(), timeout, |s| {
+                s.writing.is_some() || !s.lines.is_empty()
+            })
+            .unwrap_or_else(PoisonError::into_inner);
+        !waited.timed_out()
+    }
+}
+
+/// Gives the queued lines their chance to go out when `serve` ends. The
+/// process exits right after, which would cut them off.
+struct FlushOutput;
+
+impl Drop for FlushOutput {
+    fn drop(&mut self) {
+        if let Some(queue) = OUTPUT.get() {
+            queue.flush(OUTPUT_FLUSH_TIMEOUT);
+        }
+    }
+}
+
+/// Route [`emit`] through [`OUTPUT`] from here on.
+fn start_output_queue() -> Result<FlushOutput, String> {
+    let queue = OUTPUT.get_or_init(OutputQueue::default);
+    thread::Builder::new()
+        .name("Output".to_string())
+        .spawn(move || queue.drain(std::io::stdout()))
+        .map_err(|e| format!("failed to spawn the output thread: {e}"))?;
+    Ok(FlushOutput)
 }
 
 // ---------------------------------------------------------------------------
@@ -3077,13 +3249,7 @@ fn start_cyclic_tier(
         }
     }
     cyclic.on_input(|slot, subslot, data| {
-        emit(&cyclic_line(
-            slot,
-            subslot,
-            host_unix_us(),
-            data.len(),
-            &hex_encode(data),
-        ));
+        emit_stream(|| cyclic_line(slot, subslot, host_unix_us(), data.len(), &hex_encode(data)));
     });
     // The cyclic layer reports its own failures through these two callbacks,
     // and nothing was listening: a watchdog escalation named its cause and
@@ -3468,6 +3634,8 @@ fn cmd_serve(
         .as_ref()
         .map_or(SAFE_OUTPUT_BYTE, |c| c.initial_level);
     check_initial_level(initial_level, allow_mask)?;
+    // Bound first so it is dropped last, after the lines of the teardown.
+    let _flush_output = start_output_queue()?;
     install_shutdown_handler()?;
     // A hard exit is safe unless we are driving the output image: with no
     // level bit ever set, the image stays all zeros, which is the safe image.
@@ -3570,6 +3738,9 @@ fn cmd_serve(
     let stop = 'run: loop {
         if SHUTDOWN.load(Ordering::SeqCst) {
             break 'run ServeStop::Reason("signal");
+        }
+        if OUTPUT.get().is_some_and(OutputQueue::stalled) {
+            break 'run ServeStop::Reason("stdout_stalled");
         }
         if seconds > 0 && start.elapsed().as_secs() >= seconds {
             break 'run ServeStop::Reason("timer");
@@ -6607,6 +6778,85 @@ mod tests {
         for bad in ["a\u{20ac}", "\u{e4}", "0x\u{1f600}"] {
             assert!(parse_hex(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// A writer whose first write blocks until the test drops the sender.
+    struct StuckPipe(mpsc::Receiver<()>);
+
+    impl std::io::Write for StuckPipe {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            let _ = self.0.recv();
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_caller_that_stops_reading_blocks_no_line_and_is_noticed() {
+        let queue: &'static OutputQueue = Box::leak(Box::default());
+        let (release, stuck) = mpsc::channel();
+        thread::spawn(move || queue.drain(StuckPipe(stuck)));
+        // From here on the writer is stuck, so the counts below are exact.
+        queue.push("first".to_string());
+        while queue.lock().writing.is_none() {
+            thread::yield_now();
+        }
+
+        // Cycle-rate lines alone never count as a stall, they are dropped.
+        for _ in 0..OUTPUT_STALL_LIMIT * 2 {
+            queue.push_stream(|| "sample".to_string());
+        }
+        assert!(!queue.stalled());
+        assert_eq!(queue.lock().lines.len(), OUTPUT_STREAM_LIMIT);
+        assert!(!queue.flush(Duration::from_millis(20)));
+
+        for _ in 0..OUTPUT_HARD_LIMIT * 2 {
+            queue.push("answer".to_string());
+        }
+        assert!(queue.stalled());
+        assert_eq!(queue.lock().lines.len(), OUTPUT_HARD_LIMIT);
+
+        // The drop is announced once, ahead of the line that follows it.
+        let warnings = |q: &OutputQueue| {
+            let state = q.lock();
+            state
+                .lines
+                .iter()
+                .filter(|l| l.contains("output_dropped"))
+                .count()
+        };
+        assert_eq!(warnings(queue), 1);
+        drop(release);
+        assert!(queue.flush(Duration::from_secs(10)));
+    }
+
+    #[test]
+    fn a_line_stuck_in_the_pipe_counts_as_a_stall_after_a_while() {
+        let queue = OutputQueue::default();
+        queue.lock().writing = Some(Instant::now());
+        assert!(!queue.stalled());
+        queue.lock().writing = Instant::now().checked_sub(OUTPUT_STALL_TIMEOUT);
+        assert!(queue.stalled());
+    }
+
+    #[test]
+    fn a_closed_pipe_is_noticed_with_the_first_line() {
+        struct ClosedPipe;
+        impl std::io::Write for ClosedPipe {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::BrokenPipe.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let queue: &'static OutputQueue = Box::leak(Box::default());
+        thread::spawn(move || queue.drain(ClosedPipe));
+        queue.push("answer".to_string());
+        assert!(queue.flush(Duration::from_secs(10)));
+        assert!(queue.stalled());
     }
 
     #[test]

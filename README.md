@@ -53,7 +53,8 @@ its outputs**. Whatever those outputs are wired to, it will drive them.
   `--allow-mask`, probes the current output state before taking over, holds a
   dead-man while any level bit is held, and runs a commanded safe shutdown
   (drive the all-zero image, verify it, then release) on **every** exit path
-  including signals, a failed startup and a lost cyclic link. If it cannot verify the safe image
+  including signals, a failed startup, a caller that stops reading stdout and a
+  lost cyclic link. If it cannot verify the safe image
   it says so and exits non-zero.
 - Those guardrails are engineering care, not a safety certification. Treat this
   as bench equipment and keep an independent means of removing power.
