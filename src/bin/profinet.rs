@@ -894,7 +894,7 @@ fn cmd_set_ip(
 
 fn cmd_signal(set: &DcpSet, target: &str) -> Result<i32, String> {
     let dst = s2mac(target)?;
-    let request = dcp::signal_request(&set.my_mac, &dst, gen_xid()?, 3000);
+    let request = dcp::signal_request(&set.my_mac, &dst, gen_xid()?);
     set.banner(format_args!("Signalling device {target}..."));
     set.send(
         DcpAction::Signal,
