@@ -719,6 +719,7 @@ fn setup_with(slots: Vec<IoSlot>) -> IocrSetup {
 
 fn slot(slot: u16, subslot: u16, input_length: usize, output_length: usize) -> IoSlot {
     IoSlot {
+        api: 0,
         slot,
         subslot,
         module_ident: 0x00010001,

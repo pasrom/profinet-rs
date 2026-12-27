@@ -106,6 +106,7 @@ fn golden_io_slots_from_device() {
         .expect("build_io_slots")
         .iter()
         .map(|s| DeviceSlot {
+            api: 0,
             slot: s.slot,
             subslot: s.subslot,
             module_ident: s.module_ident,
@@ -113,6 +114,7 @@ fn golden_io_slots_from_device() {
         })
         .collect();
     device_slots.push(DeviceSlot {
+        api: 0,
         slot: 9,
         subslot: 1,
         module_ident: 0xDEAD,
@@ -134,6 +136,7 @@ fn data_submodule_lengths_resolved_by_ident() {
     // in, 2 bytes out.
     let device = load_gsdml(fixture_path()).expect("load demo GSDML");
     let device_slots = [DeviceSlot {
+        api: 0,
         slot: 1,
         subslot: 1,
         module_ident: 0x0000_0010,
@@ -145,6 +148,7 @@ fn data_submodule_lengths_resolved_by_ident() {
     assert_eq!(
         slots,
         vec![IoSlot {
+            api: 0,
             slot: 1,
             subslot: 1,
             module_ident: 0x0000_0010,
@@ -791,12 +795,14 @@ fn from_device_matching_fills_io_sizes() {
     let dev = device_from_xml(MINIMAL_GSDML);
     let device_slots = [
         DeviceSlot {
+            api: 0,
             slot: 0,
             subslot: 1,
             module_ident: 0x0000_0001,
             submodule_ident: 0x0000_0001,
         },
         DeviceSlot {
+            api: 0,
             slot: 1,
             subslot: 1,
             module_ident: 0x0000_0010,
@@ -813,6 +819,7 @@ fn from_device_matching_fills_io_sizes() {
 fn from_device_unknown_module_gets_zero() {
     let dev = device_from_xml(MINIMAL_GSDML);
     let device_slots = [DeviceSlot {
+        api: 0,
         slot: 1,
         subslot: 1,
         module_ident: 0xDEAD_BEEF,
@@ -827,6 +834,7 @@ fn from_device_unknown_module_gets_zero() {
 fn from_device_preserves_slot_subslot() {
     let dev = device_from_xml(MINIMAL_GSDML);
     let device_slots = [DeviceSlot {
+        api: 0,
         slot: 7,
         subslot: 3,
         module_ident: 0x0000_0020,
@@ -842,6 +850,7 @@ fn from_device_preserves_slot_subslot() {
 fn from_device_system_submodule_matching() {
     let dev = device_from_xml(MINIMAL_GSDML);
     let device_slots = [DeviceSlot {
+        api: 0,
         slot: 0,
         subslot: 0x8000,
         module_ident: 0x0000_0001,
@@ -1221,18 +1230,21 @@ fn useable_build_io_slots_from_device_with_catalog() {
     let dev = device_from_xml(GSDML_WITH_SUBMODULE_LIST);
     let device_slots = [
         DeviceSlot {
+            api: 0,
             slot: 1,
             subslot: 1,
             module_ident: 0x1000_0000,
             submodule_ident: 0x2000_0000,
         }, // IDM_DEV inline
         DeviceSlot {
+            api: 0,
             slot: 2,
             subslot: 1,
             module_ident: 0x1000_032A,
             submodule_ident: 0x0000_0001,
         }, // IDS_TOTAL
         DeviceSlot {
+            api: 0,
             slot: 2,
             subslot: 2,
             module_ident: 0x1000_032A,
@@ -1255,4 +1267,40 @@ fn useable_inline_module_unaffected() {
     assert_eq!(dev_slots.len(), 1);
     assert_eq!(dev_slots[0].input_length, 2);
     assert_eq!(dev_slots[0].output_length, 2);
+}
+
+#[test]
+fn slots_take_the_api_of_the_application_process() {
+    let xml = GSDML_WITH_SUBMODULE_LIST
+        .replace(
+            "<ApplicationProcess>",
+            "<ApplicationProcess><ApplicationProcessAPI API=\"14848\">",
+        )
+        .replace(
+            "</ApplicationProcess>",
+            "</ApplicationProcessAPI></ApplicationProcess>",
+        );
+    let slots = device_from_xml(&xml)
+        .build_io_slots(None, None, None)
+        .unwrap();
+    assert!(slots.len() > 2 && slots.iter().all(|s| s.api == 0x3A00));
+    let slots = device_from_xml(GSDML_WITH_SUBMODULE_LIST)
+        .build_io_slots(None, None, None)
+        .unwrap();
+    assert!(slots.iter().all(|s| s.api == 0));
+}
+
+#[test]
+fn slots_built_from_a_device_keep_its_api() {
+    let found = DeviceSlot {
+        slot: 1,
+        subslot: 1,
+        api: 0x3A00,
+        module_ident: 0x1000_0000,
+        submodule_ident: 0x2000_0000,
+    };
+    let slots = device_from_xml(GSDML_WITH_SUBMODULE_LIST)
+        .build_io_slots_from_device(&[found], None)
+        .unwrap();
+    assert_eq!((slots[0].api, slots[0].input_length), (0x3A00, 2));
 }
