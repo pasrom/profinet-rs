@@ -1505,10 +1505,11 @@ fn cmd_cyclic(
     // flowing.
     // On failure the AR is released and the frames stopped, rather than
     // leaving the device to wait out its data-hold timer.
-    if let Err(e) = conn
-        .prm_end()
-        .and_then(|_| conn.application_ready(APP_READY_TIMEOUT))
-    {
+    if let Err(e) = conn.prm_end().and_then(|_| {
+        conn.application_ready_unless(APP_READY_TIMEOUT, || {
+            cyclic.abort_status().map(ar_abort_message)
+        })
+    }) {
         cyclic.stop();
         conn.release();
         return Err(e);
@@ -1669,6 +1670,16 @@ fn cyclic_abort_reason(state: CyclicState, ever_faulted: bool) -> Option<&'stati
         CyclicState::Stopped => Some("cyclic_stopped"),
         _ => None,
     }
+}
+
+/// Error out of the `serve` startup once a termination signal arrived. The
+/// command loop is not running yet, so without this the signal would only be
+/// seen after the takeover it was meant to prevent.
+fn refuse_if_interrupted() -> Result<(), String> {
+    if SHUTDOWN.load(Ordering::SeqCst) {
+        return Err("interrupted by a signal during startup".to_string());
+    }
+    Ok(())
 }
 
 /// Install the termination handler that raises [`SHUTDOWN`]. With the ctrlc
@@ -2964,6 +2975,7 @@ fn start_cyclic_tier(
     // Release before it accepts the new AR.
     conn.release();
     thread::sleep(Duration::from_millis(500));
+    refuse_if_interrupted()?;
 
     let dev = resolve_device(iface, target, timeout)?;
     let cm_ip = source_address(iface, dev.ip)?;
@@ -2987,6 +2999,9 @@ fn start_cyclic_tier(
         RPC_TIMEOUT,
     )?;
     conn.set_reject_dcp_set(reject_dcp_set);
+    // Resolving the station took a while; this is the last point at which the
+    // device has not been taken over yet.
+    refuse_if_interrupted()?;
     let result = conn.connect(&cm_mac, CM_STATION_NAME, &setup)?;
     if let Some(why) = refused_dap_ident(&conn.module_diffs, dap_ident) {
         conn.release();
@@ -3086,6 +3101,8 @@ fn start_cyclic_tier(
             to.as_str(),
         ));
     });
+    // Nothing is driven yet: `conn` releases the AR on this return.
+    refuse_if_interrupted()?;
     cyclic.start()?;
     // Outside `finish`, so that a failure in there leaves the alarms
     // acknowledged while the shutdown below still needs the AR.
@@ -3113,8 +3130,14 @@ fn start_cyclic_tier(
         }
         // PrmEnd only after RT output is flowing: some devices start their
         // input provider only once they see valid controller frames.
+        refuse_if_interrupted()?;
         conn.prm_end()?;
-        conn.application_ready(APP_READY_TIMEOUT).map(|_| ())
+        conn.application_ready_unless(APP_READY_TIMEOUT, || {
+            refuse_if_interrupted()
+                .err()
+                .or_else(|| cyclic.abort_status().map(ar_abort_message))
+        })?;
+        refuse_if_interrupted()
     };
     if let Err(e) = finish() {
         // Frames are on the wire, `--initial-level` included, so this owes the
@@ -3124,7 +3147,12 @@ fn start_cyclic_tier(
             conn.release();
             return Err(e);
         }
-        let verified = safe_shutdown(&mut conn, &mut cyclic, output, cycle_ms, "startup_failed");
+        let reason = if SHUTDOWN.load(Ordering::SeqCst) {
+            "signal"
+        } else {
+            "startup_failed"
+        };
+        let verified = safe_shutdown(&mut conn, &mut cyclic, output, cycle_ms, reason);
         return Err(match safe_shutdown_verdict(verified) {
             Ok(_) => e,
             Err(unverified) => format!("{e}; {unverified}"),
