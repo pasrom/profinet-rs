@@ -913,6 +913,9 @@ struct UdpTransport {
     peer: SocketAddr,
 }
 
+/// How often a wait for ApplicationReady checks whether it was cancelled.
+const APP_READY_POLL: Duration = Duration::from_millis(100);
+
 fn is_timeout(e: &std::io::Error) -> bool {
     matches!(
         e.kind(),
@@ -1375,6 +1378,17 @@ impl RpcConn {
     /// and confirm it with DONE (`application_ready`), returning the NRD
     /// body of the device's request.
     pub fn application_ready(&mut self, timeout: Duration) -> Result<Vec<u8>, String> {
+        self.application_ready_unless(timeout, || None)
+    }
+
+    /// [`RpcConn::application_ready`], giving up early with the reason
+    /// `cancelled` returns. It is asked at least every
+    /// [`APP_READY_POLL`], so a wait of many seconds stays interruptible.
+    pub fn application_ready_unless(
+        &mut self,
+        timeout: Duration,
+        cancelled: impl Fn() -> Option<String>,
+    ) -> Result<Vec<u8>, String> {
         if !self.connected {
             return Err("Not connected".to_string());
         }
@@ -1393,8 +1407,12 @@ impl RpcConn {
                 .checked_duration_since(Instant::now())
                 .filter(|r| !r.is_zero())
                 .ok_or_else(timeout_err)?;
-            let Some(payload) = self.transport.recv_ccontrol(remaining)? else {
-                return Err(timeout_err());
+            if let Some(why) = cancelled() {
+                return Err(why);
+            }
+            let wait = remaining.min(APP_READY_POLL);
+            let Some(payload) = self.transport.recv_ccontrol(wait)? else {
+                continue;
             };
             // Ignore anything that is not a CControl ApplicationReady, like
             // the reference does.
@@ -3097,5 +3115,17 @@ mod tests {
         let apis: Vec<&[u8]> = sent.iter().map(|r| &r[124..128]).collect();
         let (given, zero) = (&[0u8, 0, 0x3A, 0][..], &[0u8; 4][..]);
         assert_eq!(apis, [given, given, given, zero]);
+    }
+
+    #[test]
+    fn application_ready_can_be_cancelled() {
+        let (mut conn, _state) = scripted_conn();
+        conn.connected = true;
+        let started = Instant::now();
+        let err = conn
+            .application_ready_unless(Duration::from_secs(30), || Some("stop".to_string()))
+            .unwrap_err();
+        assert_eq!(err, "stop");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
