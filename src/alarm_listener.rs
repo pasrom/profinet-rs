@@ -616,6 +616,28 @@ impl AlarmChannel {
 // ---------------------------------------------------------------------------
 
 type AlarmCallback = Box<dyn Fn(&AlarmNotification) + Send + 'static>;
+type AbortCallback = Box<dyn Fn(u32) + Send + 'static>;
+
+/// Whether an RTA ERROR PDU is about the AR of `endpoint`. The capture sees
+/// other stations' frames, and the controller's alarm reference is the same
+/// small number in every AR, so it takes the address and the reference the
+/// device assigned to this AR to tell it from an earlier or a foreign one.
+fn ends_our_ar(
+    frame: &[u8],
+    header: &RtaHeader,
+    endpoint: &AlarmEndpoint,
+    controller_mac: &[u8; 6],
+) -> bool {
+    frame.starts_with(controller_mac) && header.alarm_src_endpoint == endpoint.device_ref
+}
+
+/// PNIOStatus out of an RTA ERROR PDU (`payload` starts at the RTA header), 0
+/// when the PDU is too short to carry one.
+fn abort_pnio_status(payload: &[u8]) -> u32 {
+    payload
+        .get(RtaHeader::SIZE..RtaHeader::SIZE + 4)
+        .map_or(0, |b| u32::from_be_bytes([b[0], b[1], b[2], b[3]]))
+}
 
 /// Background listener for PROFINET alarm notifications (`AlarmListener`):
 /// a thread receives alarm frames from the device, parses them, invokes the
@@ -626,6 +648,7 @@ pub struct AlarmListener {
     pub controller_mac: [u8; 6],
     running: Arc<AtomicBool>,
     callbacks: Arc<Mutex<Vec<(usize, AlarmCallback)>>>,
+    abort_callbacks: Arc<Mutex<Vec<AbortCallback>>>,
     next_callback_id: usize,
     thread: Option<std::thread::JoinHandle<()>>,
 }
@@ -650,6 +673,7 @@ impl AlarmListener {
             controller_mac: controller_mac.unwrap_or([0u8; 6]),
             running: Arc::new(AtomicBool::new(false)),
             callbacks: Arc::new(Mutex::new(Vec::new())),
+            abort_callbacks: Arc::new(Mutex::new(Vec::new())),
             next_callback_id: 0,
             thread: None,
         }
@@ -670,6 +694,19 @@ impl AlarmListener {
             .expect("callbacks lock poisoned")
             .push((id, Box::new(callback)));
         id
+    }
+
+    /// Register a callback for an AR abort (`add_abort_callback`). A device
+    /// ends an AR it no longer accepts with an RTA ERROR PDU on the alarm
+    /// channel; the callback receives its PNIOStatus on the listener thread.
+    pub fn add_abort_callback<F>(&mut self, callback: F)
+    where
+        F: Fn(u32) + Send + 'static,
+    {
+        self.abort_callbacks
+            .lock()
+            .expect("abort callbacks lock poisoned")
+            .push(Box::new(callback));
     }
 
     /// Remove a previously registered callback by id (`remove_callback`).
@@ -711,6 +748,7 @@ impl AlarmListener {
 
         let running = Arc::clone(&self.running);
         let callbacks = Arc::clone(&self.callbacks);
+        let abort_callbacks = Arc::clone(&self.abort_callbacks);
         let endpoint = self.endpoint.clone();
         let controller_mac = self.controller_mac;
 
@@ -753,7 +791,18 @@ impl AlarmListener {
                 let channel = if is_high { &mut high_ch } else { &mut low };
 
                 let action = channel.on_pdu(&rta);
-                if action == RtaAction::OurDataAcked {
+                if action == RtaAction::DeviceError {
+                    if !ends_our_ar(&frame, &rta, &endpoint, &controller_mac) {
+                        continue;
+                    }
+                    let status = abort_pnio_status(payload);
+                    for callback in abort_callbacks
+                        .lock()
+                        .expect("abort callbacks lock poisoned")
+                        .iter()
+                    {
+                        callback(status);
+                    }
                     continue;
                 }
                 if action == RtaAction::SendNack {
@@ -767,7 +816,7 @@ impl AlarmListener {
                     ));
                     continue;
                 }
-                // Ignore, DeviceNack and DeviceError carry no notification.
+                // Ignore, OurDataAcked and DeviceNack carry no notification.
                 if action != RtaAction::ReAck && action != RtaAction::Accept {
                     continue;
                 }
@@ -866,5 +915,30 @@ mod tests {
         // The one after acknowledges it.
         assert_eq!(channel.on_pdu(&data_pdu(1, sent)), RtaAction::Accept);
         assert!(channel.pending.is_none());
+    }
+
+    #[test]
+    fn only_an_error_pdu_for_our_ar_ends_it() {
+        const US: [u8; 6] = [2, 0, 0, 0, 0, 1];
+        let endpoint = AlarmEndpoint {
+            device_ref: 2,
+            ..AlarmEndpoint::default()
+        };
+        let ours = data_pdu(0, 0); // from alarm reference 2
+        let earlier_ar = RtaHeader {
+            alarm_src_endpoint: 3,
+            ..ours
+        };
+        assert!(ends_our_ar(&US, &ours, &endpoint, &US));
+        assert!(!ends_our_ar(&US, &earlier_ar, &endpoint, &US));
+        assert!(!ends_our_ar(&[2, 0, 0, 0, 0, 9], &ours, &endpoint, &US));
+    }
+
+    #[test]
+    fn the_abort_status_follows_the_rta_header() {
+        let mut pdu = vec![0u8; RtaHeader::SIZE];
+        assert_eq!(abort_pnio_status(&pdu), 0);
+        pdu.extend_from_slice(&[0xCF, 0x81, 0xFD, 0x05]);
+        assert_eq!(abort_pnio_status(&pdu), 0xCF81_FD05);
     }
 }
