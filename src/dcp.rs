@@ -368,19 +368,21 @@ pub fn set_ip_request_qualified(
     )
 }
 
+/// SignalValue "flash once". IEC 61158-6-10 defines no other: the device
+/// decides how long and in what pattern it flashes.
+const SIGNAL_VALUE_FLASH_ONCE: u16 = 0x0100;
+
 /// Control/Signal request to flash the device LEDs (dcp.py signal_device):
-/// BlockInfo 0x0001 (temporary signal) followed by the duration in 100 ms
-/// units — the same qualifier ++ value layout as a SET block.
-pub fn signal_request(src_mac: &[u8; 6], dst_mac: &[u8; 6], xid: u32, duration_ms: u32) -> Vec<u8> {
-    let duration_units = (duration_ms / 100).max(1) as u16;
+/// BlockQualifier 0x0000 followed by the SignalValue.
+pub fn signal_request(src_mac: &[u8; 6], dst_mac: &[u8; 6], xid: u32) -> Vec<u8> {
     set_request(
         src_mac,
         dst_mac,
         xid,
         DCP_OPTION_CONTROL,
         DCP_SUBOPTION_CONTROL_SIGNAL,
-        0x0001,
-        &duration_units.to_be_bytes(),
+        0x0000,
+        &SIGNAL_VALUE_FLASH_ONCE.to_be_bytes(),
     )
 }
 

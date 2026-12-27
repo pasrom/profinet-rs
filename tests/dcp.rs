@@ -295,10 +295,10 @@ mod cli_builders {
 
     #[test]
     fn signal_request_matches_reference() {
-        // 3000 ms -> 30 (0x1e) units of 100 ms, temporary-signal qualifier.
+        // Qualifier 0x0000, SignalValue 0x0100 (flash once).
         assert_eq!(
-            hx(&signal_request(&S, &D, X, 3000)),
-            "aabbccddeeff0011223344558892fefd04001234567800000008050300040001001e"
+            hx(&signal_request(&S, &D, X)),
+            "aabbccddeeff0011223344558892fefd040012345678000000080503000400000100"
         );
     }
 
