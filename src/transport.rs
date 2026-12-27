@@ -1410,10 +1410,22 @@ impl RpcConn {
         }
     }
 
-    /// Read a data record via slot/subslot/index (`read()` with api=0),
-    /// returning the raw record payload.
+    /// Read a data record of API 0 via slot/subslot/index, returning the raw
+    /// record payload.
     pub fn read_raw(
         &mut self,
+        idx: u16,
+        slot: u16,
+        subslot: u16,
+        length: u32,
+    ) -> Result<Vec<u8>, String> {
+        self.read_raw_api(0, idx, slot, subslot, length)
+    }
+
+    /// [`RpcConn::read_raw`] for a submodule of the given API (`read()`).
+    pub fn read_raw_api(
+        &mut self,
+        api: u32,
         idx: u16,
         slot: u16,
         subslot: u16,
@@ -1428,7 +1440,7 @@ impl RpcConn {
             &self.ar_uuid,
             seq,
             record_seq,
-            0,
+            api,
             slot,
             subslot,
             idx,
@@ -1453,13 +1465,25 @@ impl RpcConn {
         subslot: u16,
         length: u32,
     ) -> Result<Vec<u8>, String> {
+        self.read_raw_implicit_api(0, idx, slot, subslot, length)
+    }
+
+    /// [`RpcConn::read_raw_implicit`] for a submodule of the given API.
+    pub fn read_raw_implicit_api(
+        &mut self,
+        api: u32,
+        idx: u16,
+        slot: u16,
+        subslot: u16,
+        length: u32,
+    ) -> Result<Vec<u8>, String> {
         let seq = self.next_seq();
         let req = rpc::read_record_implicit_request(
             &self.object_uuid,
             &rpc::IFACE_UUID_DEVICE,
             &self.activity_uuid,
             seq,
-            0,
+            api,
             slot,
             subslot,
             idx,
@@ -1583,8 +1607,20 @@ impl RpcConn {
         results
     }
 
-    /// Write a data record via slot/subslot/index (`write()` with api=0).
+    /// Write a data record of API 0 via slot/subslot/index.
     pub fn write(&mut self, idx: u16, slot: u16, subslot: u16, data: &[u8]) -> Result<(), String> {
+        self.write_api(0, idx, slot, subslot, data)
+    }
+
+    /// [`RpcConn::write`] for a submodule of the given API (`write()`).
+    pub fn write_api(
+        &mut self,
+        api: u32,
+        idx: u16,
+        slot: u16,
+        subslot: u16,
+        data: &[u8],
+    ) -> Result<(), String> {
         let seq = self.next_seq();
         let record_seq = self.next_record_seq();
         let req = rpc::write_record_request_seq(
@@ -1594,7 +1630,7 @@ impl RpcConn {
             &self.ar_uuid,
             seq,
             record_seq,
-            0,
+            api,
             slot,
             subslot,
             idx,
@@ -1868,6 +1904,7 @@ mod tests {
     fn sample_setup() -> IocrSetup {
         IocrSetup {
             io_slots: vec![IoSlot {
+                api: 0,
                 slot: 1,
                 subslot: 1,
                 module_ident: 0x0000_0002,
@@ -3044,5 +3081,21 @@ mod tests {
         other.extend_from_slice(&[0u8; 8]);
 
         assert!(parse_module_diff_block(&other).is_empty());
+    }
+
+    #[test]
+    fn record_requests_carry_the_given_api() {
+        let (mut conn, state) = scripted_conn();
+        conn.connected = true;
+        // The replies do not matter, only what was asked for.
+        let _ = conn.read_raw_api(0x3A00, 0x8028, 1, 1, 8);
+        let _ = conn.read_raw_implicit_api(0x3A00, 0x8028, 1, 1, 8);
+        let _ = conn.write_api(0x3A00, 0x1234, 1, 1, &[1]);
+        let _ = conn.read_raw(0x8028, 1, 1, 8);
+        let sent = &state.lock().unwrap().sent;
+        // RPC header (80), NRD (20), block header (6), SeqNumber (2), AR UUID (16).
+        let apis: Vec<&[u8]> = sent.iter().map(|r| &r[124..128]).collect();
+        let (given, zero) = (&[0u8, 0, 0x3A, 0][..], &[0u8; 4][..]);
+        assert_eq!(apis, [given, given, given, zero]);
     }
 }

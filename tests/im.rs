@@ -446,6 +446,7 @@ fn slot_info_converts_to_gsdml_device_slot() {
     assert_eq!(
         slot.to_device_slot(),
         DeviceSlot {
+            api: 0,
             slot: 1,
             subslot: 2,
             module_ident: 0x100,

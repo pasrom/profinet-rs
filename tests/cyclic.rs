@@ -650,6 +650,7 @@ fn stop_frame_data_status_clears_provider_run() {
 
 fn fake_slot(slot: u16, subslot: u16, input_length: usize, output_length: usize) -> IoSlot {
     IoSlot {
+        api: 0,
         slot,
         subslot,
         module_ident: 0,

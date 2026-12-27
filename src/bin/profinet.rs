@@ -31,8 +31,9 @@ use profinet_rs::connect::{
 };
 use profinet_rs::cyclic::{ar_abort_message, CyclicController, CyclicState};
 use profinet_rs::dcp;
-use profinet_rs::gsdml::{load_gsdml, IoSlot};
+use profinet_rs::gsdml::{load_gsdml, DeviceSlot, IoSlot};
 use profinet_rs::im;
+use profinet_rs::indices::{RECORD_INPUT_DATA, RECORD_OUTPUT_DATA};
 use profinet_rs::pcap::{self, RawSocket};
 use profinet_rs::rt::{build_iocr_configs, is_rt_class_1_frame_id, IOXS_DATA_STATE_GOOD};
 use profinet_rs::transport::{ModuleDiff, RpcConn, READ_LENGTH};
@@ -1148,6 +1149,7 @@ fn rpc_connect_with_dcp_lock(
 fn cmd_read(
     iface: &str,
     target: &str,
+    api: u32,
     slot: u16,
     subslot: u16,
     index: &str,
@@ -1159,23 +1161,25 @@ fn cmd_read(
     if implicit {
         println!("Reading {target} without an AR (Read Implicit)...");
         let mut conn = rpc_transport(iface, target, timeout)?;
-        let data = conn.read_raw_implicit(idx, slot, subslot, length)?;
+        let data = conn.read_raw_implicit_api(api, idx, slot, subslot, length)?;
         println!("Read {} bytes:", data.len());
         println!("{}", hex_encode(&data));
         return Ok(0);
     }
     println!("Connecting to {target}...");
     let mut conn = rpc_connect(iface, target, timeout)?;
-    let data = conn.read_raw(idx, slot, subslot, length)?;
+    let data = conn.read_raw_api(api, idx, slot, subslot, length)?;
     conn.release();
     println!("Read {} bytes:", data.len());
     println!("{}", hex_encode(&data));
     Ok(0)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_write(
     iface: &str,
     target: &str,
+    api: u32,
     slot: u16,
     subslot: u16,
     index: &str,
@@ -1186,7 +1190,7 @@ fn cmd_write(
     let idx = parse_index(index)?;
     let data = parse_hex(data_hex)?;
     let mut conn = rpc_connect(iface, target, timeout)?;
-    conn.write(idx, slot, subslot, &data)?;
+    conn.write_api(api, idx, slot, subslot, &data)?;
     conn.release();
     println!(
         "Wrote {} bytes to slot={slot} subslot={subslot} index=0x{idx:04X}",
@@ -1218,11 +1222,12 @@ fn cmd_read_inm0_filter(iface: &str, target: &str, timeout: Duration) -> Result<
 fn cmd_read_inm(iface: &str, args: &ImArgs, idx: u16, timeout: Duration) -> Result<i32, String> {
     println!("Connecting to {}...", args.target);
     let mut conn = rpc_connect(iface, &args.target, timeout)?;
+    let record = conn.read_raw_api(args.api, idx, args.slot, args.subslot, READ_LENGTH);
     let out = match idx {
-        im::IM0 => conn.read_im0(args.slot, args.subslot).map(print_im0),
-        im::IM1 => conn.read_im1(args.slot, args.subslot).map(print_im1),
-        im::IM2 => conn.read_im2(args.slot, args.subslot).map(print_im2),
-        _ => conn.read_im3(args.slot, args.subslot).map(print_im3),
+        im::IM0 => record.and_then(|d| im::parse_im0(&d)).map(print_im0),
+        im::IM1 => record.and_then(|d| im::parse_im1(&d)).map(print_im1),
+        im::IM2 => record.and_then(|d| im::parse_im2(&d)).map(print_im2),
+        _ => record.and_then(|d| im::parse_im3(&d)).map(print_im3),
     };
     conn.release();
     match out {
@@ -1617,6 +1622,7 @@ const PACED_READ_RETRIES: usize = 4;
 /// paces them with the caller's own `--gap-ms`.
 fn paced_read(
     conn: &mut RpcConn,
+    api: u32,
     idx: u16,
     slot: u16,
     subslot: u16,
@@ -1628,7 +1634,7 @@ fn paced_read(
             std::thread::sleep(Duration::from_millis(50));
         }
         std::thread::sleep(ACYCLIC_READ_GAP);
-        match conn.read_raw(idx, slot, subslot, length) {
+        match conn.read_raw_api(api, idx, slot, subslot, length) {
             Ok(d) => return Ok(d),
             Err(e) if e.contains(PNIO_BUSY_STATUS) => last = e, // guard hit: retry
             Err(e) => return Err(e), // wrong length / bad index: no point retrying
@@ -1849,15 +1855,15 @@ fn ownership_probe_verdict(
 /// only watches falls back to `fallback`.
 fn output_submodule(
     io_slots: &[IoSlot],
-    fallback: (u16, u16),
+    fallback: &IoSlot,
     commanding: bool,
-) -> Result<(u16, u16), String> {
+) -> Result<OutputAddress, String> {
     match io_slots.iter().find(|s| s.output_length > 0) {
-        Some(s) => Ok((s.slot, s.subslot)),
+        Some(s) => Ok(s.into()),
         None if commanding => {
             Err("refusing to drive outputs: no submodule has output data".to_string())
         }
-        None => Ok(fallback),
+        None => Ok(fallback.into()),
     }
 }
 
@@ -2861,24 +2867,29 @@ fn start_cyclic_tier(
 
     // Pre-flight: the GSDML must agree with the running firmware about the
     // input image, or every cyclic frame decodes to zeros without any error.
-    let (in_slot, in_subslot) = match input_submodule {
-        Some(pair) => pair,
+    let input = match input_submodule {
+        Some((slot, subslot)) => io_slots
+            .iter()
+            .find(|s| (s.slot, s.subslot) == (slot, subslot))
+            .ok_or_else(|| {
+                format!(
+                    "GSDML {gsdml_path} describes no submodule at slot {slot} subslot {subslot}"
+                )
+            })?,
         None => io_slots
             .iter()
             .find(|s| s.input_length > 0)
-            .map(|s| (s.slot, s.subslot))
             .ok_or_else(|| format!("GSDML {gsdml_path} describes no submodule with inputs"))?,
     };
-    let declared = io_slots
-        .iter()
-        .find(|s| s.slot == in_slot && s.subslot == in_subslot)
-        .map(|s| s.input_length)
-        .ok_or_else(|| {
-            format!(
-                "GSDML {gsdml_path} describes no submodule at slot {in_slot} subslot {in_subslot}"
-            )
-        })?;
-    let read = paced_read(&mut conn, 0x8028, in_slot, in_subslot, 128);
+    let (in_slot, in_subslot, declared) = (input.slot, input.subslot, input.input_length);
+    let read = paced_read(
+        &mut conn,
+        input.api,
+        RECORD_INPUT_DATA,
+        in_slot,
+        in_subslot,
+        128,
+    );
     let read_reason = not_provided_reason(&read);
     let (actual, preflight_skipped) =
         preflight_input_length(read, declared, tolerate_missing_io_records)?;
@@ -2902,15 +2913,14 @@ fn start_cyclic_tier(
 
     // The submodule that carries the output image, taken from the device+GSDML
     // rather than assumed: the caller drives this one, and nothing else.
-    let (out_slot, out_subslot) =
-        match output_submodule(&io_slots, (in_slot, in_subslot), require_safe_output) {
-            Ok(at) => at,
-            Err(e) => {
-                conn.release();
-                emit(&refused_setup_line("no output submodule"));
-                return Err(format!("GSDML {gsdml_path}: {e}"));
-            }
-        };
+    let output = match output_submodule(&io_slots, input, require_safe_output) {
+        Ok(at) => at,
+        Err(e) => {
+            conn.release();
+            emit(&refused_setup_line("no output submodule"));
+            return Err(format!("GSDML {gsdml_path}: {e}"));
+        }
+    };
 
     // GATE (only when this process intends to command): refuse the takeover
     // unless the device's current output image is already the safe image. A
@@ -2920,7 +2930,7 @@ fn start_cyclic_tier(
     // non-zero byte means someone else is mid-command, and taking the AR from
     // under them would cut that command short at an arbitrary point.
     if require_safe_output {
-        let probe = conn.read_raw(0x8029, out_slot, out_subslot, 128);
+        let probe = output.read_back(&mut conn);
         match &probe {
             Ok(d) => emit(&current_output_line(d.len(), &hex_encode(d))),
             Err(e) => emit_read_error("current_output", e),
@@ -3005,7 +3015,13 @@ fn start_cyclic_tier(
     let mut last = Instant::now();
     let written = conn.write_prm_records_with(&records, |c, idx, slot, subslot, data| {
         serve_rpc(&mut last, ACYCLIC_READ_GAP, || {
-            c.write(idx, slot, subslot, data)
+            c.write_api(
+                api_of(&device_slots, slot, subslot),
+                idx,
+                slot,
+                subslot,
+                data,
+            )
         })
     });
     if let Err((at, e)) = written {
@@ -3035,12 +3051,12 @@ fn start_cyclic_tier(
     // Safety: register the safe image with the controller so EVERY stop
     // path — a commanded safe shutdown, but also a panic-unwind Drop — forces
     // 0x00 into the frame buffer before STOP frames go out.
-    cyclic.set_safe_output(out_slot, out_subslot, &[SAFE_OUTPUT_BYTE]);
+    cyclic.set_safe_output(output.slot, output.subslot, &[SAFE_OUTPUT_BYTE]);
     // The first frame carries `initial_level`: start() swaps the buffered
     // image into the send buffer. The safe image above still governs every
     // stop path.
     if initial_level != SAFE_OUTPUT_BYTE {
-        if let Err(e) = cyclic.set_output_data(out_slot, out_subslot, &[initial_level]) {
+        if let Err(e) = cyclic.set_output_data(output.slot, output.subslot, &[initial_level]) {
             conn.release();
             return Err(format!("could not buffer --initial-level: {e}"));
         }
@@ -3115,15 +3131,14 @@ fn start_cyclic_tier(
         result.input_frame_id,
         result.output_frame_id,
         actual,
-        out_slot,
-        out_subslot,
+        output.slot,
+        output.subslot,
     ));
     Ok(CyclicTier {
         conn,
         cyclic,
         alarms,
-        out_slot,
-        out_subslot,
+        output,
     })
 }
 
@@ -3135,8 +3150,41 @@ struct CyclicTier {
     conn: RpcConn,
     cyclic: CyclicController,
     alarms: Option<AlarmListener>,
-    out_slot: u16,
-    out_subslot: u16,
+    output: OutputAddress,
+}
+
+/// The submodule whose output image a session drives and reads back.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct OutputAddress {
+    api: u32,
+    slot: u16,
+    subslot: u16,
+}
+
+impl OutputAddress {
+    /// The output image as the device applies it.
+    fn read_back(self, conn: &mut RpcConn) -> Result<Vec<u8>, String> {
+        conn.read_raw_api(self.api, RECORD_OUTPUT_DATA, self.slot, self.subslot, 128)
+    }
+}
+
+impl From<&IoSlot> for OutputAddress {
+    fn from(s: &IoSlot) -> Self {
+        OutputAddress {
+            api: s.api,
+            slot: s.slot,
+            subslot: s.subslot,
+        }
+    }
+}
+
+/// API of a submodule the device reported, 0 for one it did not: a request to
+/// that one is the device's to refuse.
+fn api_of(device_slots: &[DeviceSlot], slot: u16, subslot: u16) -> u32 {
+    device_slots
+        .iter()
+        .find(|s| (s.slot, s.subslot) == (slot, subslot))
+        .map_or(0, |s| s.api)
 }
 
 /// Host wall-clock in microseconds since the Unix epoch, for pairing an
@@ -3406,7 +3454,7 @@ fn cmd_serve(
     // Held for the life of the session: dropping it stops acknowledging
     // alarms, and the device then aborts the AR on its next one.
     let mut _alarm_listener: Option<AlarmListener> = None;
-    let (mut out_slot, mut out_subslot) = (0u16, 0u16);
+    let mut output = OutputAddress::default();
     let mut conn = match &cyclic {
         Some(c) => {
             emit(&warning_line(
@@ -3434,8 +3482,7 @@ fn cmd_serve(
             )?;
             cyclic_ctl = Some(tier.cyclic);
             _alarm_listener = tier.alarms;
-            out_slot = tier.out_slot;
-            out_subslot = tier.out_subslot;
+            output = tier.output;
             tier.conn
         }
         None => conn,
@@ -3614,7 +3661,7 @@ fn cmd_serve(
             // on the next frame rather than on the next tick.
             let effective = state.effective();
             if effective != driven_byte {
-                if let Err(e) = ctl.set_output_data(out_slot, out_subslot, &[effective]) {
+                if let Err(e) = ctl.set_output_data(output.slot, output.subslot, &[effective]) {
                     emit(&error_msg_line(&format!("set_output_data failed: {e}")));
                     break 'run ServeStop::Reason("io_error");
                 }
@@ -3622,8 +3669,8 @@ fn cmd_serve(
                 // Let at least one output frame carry the new byte before
                 // confirming it via the acyclic readback.
                 thread::sleep(Duration::from_millis(2 * cycle_ms as u64 + 25));
-                let readback = conn
-                    .read_raw(0x8029, out_slot, out_subslot, 128)
+                let readback = output
+                    .read_back(&mut conn)
                     .map(|d| hex_encode(&d))
                     .unwrap_or_default();
                 emit(&output_line(
@@ -3675,14 +3722,7 @@ fn cmd_serve(
         // Commanding or not, the AR we hold is the IO AR: every exit path goes
         // through the commanded safe shutdown, so no bit is left held.
         Some(ctl) => {
-            let verified = safe_shutdown(
-                &mut conn,
-                ctl,
-                out_slot,
-                out_subslot,
-                cycle_ms,
-                stop.reason(),
-            );
+            let verified = safe_shutdown(&mut conn, ctl, output, cycle_ms, stop.reason());
             safe_shutdown_verdict(verified).map(|_| stop.exit_code())
         }
         None => {
@@ -4098,14 +4138,13 @@ fn safe_shutdown_verdict(verified: bool) -> Result<i32, String> {
 fn safe_shutdown(
     conn: &mut RpcConn,
     cyclic: &mut CyclicController,
-    out_slot: u16,
-    out_subslot: u16,
+    output: OutputAddress,
     cycle_ms: u16,
     reason: &str,
 ) -> bool {
     let (verified, readback) = drive_and_verify_safe_output(
         || cyclic.drive_safe_output(),
-        || conn.read_raw(0x8029, out_slot, out_subslot, 128),
+        || output.read_back(conn),
         cycle_ms,
         thread::sleep,
     );
@@ -4305,23 +4344,23 @@ fn run(cli: &Cli) -> Result<i32, String> {
         ),
         Command::Read {
             target,
-            api: _,
+            api,
             slot,
             subslot,
             index,
             length,
             implicit,
         } => cmd_read(
-            iface, target, *slot, *subslot, index, *length, *implicit, timeout,
+            iface, target, *api, *slot, *subslot, index, *length, *implicit, timeout,
         ),
         Command::Write {
             target,
-            api: _,
+            api,
             slot,
             subslot,
             index,
             data,
-        } => cmd_write(iface, target, *slot, *subslot, index, data, timeout),
+        } => cmd_write(iface, target, *api, *slot, *subslot, index, data, timeout),
         Command::ReadInm0Filter { target } => cmd_read_inm0_filter(iface, target, timeout),
         Command::ReadInm0(args) => cmd_read_inm(iface, args, im::IM0, timeout),
         Command::ReadInm1(args) => cmd_read_inm(iface, args, im::IM1, timeout),
@@ -5398,6 +5437,7 @@ mod tests {
     #[test]
     fn commanding_needs_a_submodule_with_outputs() {
         let slot = |slot, input_length, output_length| IoSlot {
+            api: 0,
             slot,
             subslot: 1,
             module_ident: 0,
@@ -5406,13 +5446,16 @@ mod tests {
             output_length,
         };
         let inputs_only = [slot(0, 0, 0), slot(1, 4, 0)];
-        assert!(output_submodule(&inputs_only, (1, 1), true).is_err());
-        assert_eq!(output_submodule(&inputs_only, (1, 1), false), Ok((1, 1)));
+        assert!(output_submodule(&inputs_only, &inputs_only[1], true).is_err());
+        assert_eq!(
+            output_submodule(&inputs_only, &inputs_only[1], false),
+            Ok((&inputs_only[1]).into())
+        );
         let with_output = [slot(1, 4, 0), slot(2, 0, 1)];
         for commanding in [false, true] {
             assert_eq!(
-                output_submodule(&with_output, (1, 1), commanding),
-                Ok((2, 1))
+                output_submodule(&with_output, &with_output[0], commanding),
+                Ok((&with_output[1]).into())
             );
         }
     }
@@ -6555,5 +6598,18 @@ mod tests {
             assert!(!verified);
             assert_eq!(calls.into_inner(), round.repeat(3));
         }
+    }
+
+    #[test]
+    fn the_api_of_a_submodule_is_the_one_the_device_reported() {
+        let slot = DeviceSlot {
+            slot: 1,
+            subslot: 2,
+            module_ident: 1,
+            submodule_ident: 1,
+            api: 0x3A00,
+        };
+        assert_eq!(api_of(std::slice::from_ref(&slot), 1, 2), 0x3A00);
+        assert_eq!(api_of(&[slot], 1, 1), 0);
     }
 }

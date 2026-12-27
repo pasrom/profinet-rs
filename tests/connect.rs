@@ -14,7 +14,7 @@ use profinet_rs::connect::{
     expected_submodule_blocks, iocr_block_req, IocrSetup, AR_PROPERTIES_DEVICE_ACCESS,
     AR_PROPERTIES_IOCAR, AR_PROPERTY_REJECT_DCP_SET, AR_TYPE_IOCAR_SINGLE, AR_TYPE_IOSAR,
 };
-use profinet_rs::gsdml::{load_gsdml, DeviceSlot};
+use profinet_rs::gsdml::{load_gsdml, DeviceSlot, IoSlot};
 use profinet_rs::rpc::{self, object_uuid, IFACE_UUID_DEVICE};
 use profinet_rs::rt::build_iocr_configs;
 
@@ -59,6 +59,7 @@ fn setup() -> IocrSetup {
         .expect("build_io_slots")
         .iter()
         .map(|s| DeviceSlot {
+            api: 0,
             slot: s.slot,
             subslot: s.subslot,
             module_ident: s.module_ident,
@@ -671,4 +672,57 @@ fn device_access_connect_with_properties_defaults_to_the_plain_request() {
         .filter(|&i| plain[i] != locked[i])
         .collect();
     assert_eq!(diff, [AR_PROPERTIES_AT]);
+}
+
+/// Three submodules, the middle one in an API of its own.
+fn two_api_setup() -> IocrSetup {
+    let slot = |slot, api, input_length, output_length| IoSlot {
+        slot,
+        subslot: 1,
+        module_ident: 0x10 + u32::from(slot),
+        submodule_ident: 0x101,
+        input_length,
+        output_length,
+        api,
+    };
+    IocrSetup {
+        io_slots: vec![slot(0, 0, 0, 0), slot(1, 0x3A00, 2, 1), slot(2, 0, 4, 0)],
+        send_clock_factor: 32,
+        reduction_ratio: 32,
+        watchdog_factor: 3,
+        data_hold_factor: 3,
+    }
+}
+
+#[test]
+fn iocr_blocks_list_each_api_like_the_reference() {
+    // Bytes from the reference's _build_iocr_block for the same slots.
+    assert_eq!(
+        hex::encode(iocr_block_req(1, 1, &two_api_setup())),
+        "010200520100000100018892000000010028c0010020002000010000ffffffff00030003c0000000000000000002\
+         000000000002000000010000000200010004000000003a0000010001000100010001000100010009"
+    );
+    assert_eq!(
+        hex::encode(iocr_block_req(2, 2, &two_api_setup())),
+        "010200520100000200028892000000010028ffff0020002000010000ffffffff00030003c0000000000000000002\
+         000000000000000200000001000200020001000400003a0000010001000100000001000100010003"
+    );
+}
+
+#[test]
+fn expected_submodule_blocks_name_the_api_of_the_slot() {
+    let blocks = expected_submodule_blocks(&two_api_setup());
+    let apis: Vec<(u32, u16)> = std::iter::successors(Some(0usize), |&at| {
+        let len = u16::from_be_bytes([blocks[at + 2], blocks[at + 3]]) as usize;
+        Some(at + 4 + len).filter(|&next| next < blocks.len())
+    })
+    .map(|at| {
+        let b = &blocks[at + 8..];
+        (
+            u32::from_be_bytes([b[0], b[1], b[2], b[3]]),
+            u16::from_be_bytes([b[4], b[5]]),
+        )
+    })
+    .collect();
+    assert_eq!(apis, [(0, 0), (0x3A00, 1), (0, 2)]);
 }

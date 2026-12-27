@@ -165,7 +165,9 @@ pub fn ar_block_req(
     out
 }
 
-/// IOCRAPIObject: slot ++ subslot ++ frame_offset (6 bytes).
+const IOCR_API_OBJECT_LEN: usize = 6;
+
+/// IOCRAPIObject: slot ++ subslot ++ frame_offset ([`IOCR_API_OBJECT_LEN`]).
 fn iocr_api_object(out: &mut Vec<u8>, slot: u16, subslot: u16, frame_offset: u16) {
     out.extend_from_slice(&slot.to_be_bytes());
     out.extend_from_slice(&subslot.to_be_bytes());
@@ -186,7 +188,7 @@ pub(crate) fn in_output_cr(slot: &IoSlot) -> bool {
     slot.output_length > 0
 }
 
-/// IOCRBlockReq (0x0102): fixed 46-byte header plus one API sub-block (api 0)
+/// IOCRBlockReq (0x0102): fixed 46-byte header plus one sub-block per API
 /// listing an IODataObject per submodule that provides data in this IOCR's
 /// direction, then an IOCS entry per submodule that provides data in the
 /// other direction. A submodule without IO data counts as an input submodule
@@ -197,42 +199,47 @@ pub(crate) fn in_output_cr(slot: &IoSlot) -> bool {
 /// 0xFFFF and the device assigns the frame ID, returning it in the
 /// IOCRBlockRes of the Connect response).
 pub fn iocr_block_req(iocr_type: u16, iocr_reference: u16, setup: &IocrSetup) -> Vec<u8> {
-    // IODataObjects: submodules with data in this direction.
-    let mut objects = Vec::new();
-    let mut num_objects: u16 = 0;
-    let mut frame_offset: usize = 0;
     type Side = fn(&IoSlot) -> bool;
     let (provides, consumes): (Side, Side) = if iocr_type == 1 {
         (in_input_cr, in_output_cr)
     } else {
         (in_output_cr, in_input_cr)
     };
-    for slot in setup.io_slots.iter().filter(|s| provides(s)) {
-        let data_len = if iocr_type == 1 {
-            slot.input_length
-        } else {
-            slot.output_length
-        };
-        iocr_api_object(&mut objects, slot.slot, slot.subslot, frame_offset as u16);
-        frame_offset += data_len + 1; // data + IOPS
-        num_objects += 1;
-    }
 
-    // IOCS entries: the submodules providing data in the other direction
-    // (each contributes 1 status byte).
-    let mut iocs = Vec::new();
-    let mut iocs_count: u16 = 0;
-    for slot in setup.io_slots.iter().filter(|s| consumes(s)) {
-        iocr_api_object(&mut iocs, slot.slot, slot.subslot, frame_offset as u16);
-        frame_offset += 1;
-        iocs_count += 1;
+    // Per API in first-seen order: its IODataObjects and its IOCS entries.
+    // The frame offsets run on across the APIs, all data objects first.
+    let mut apis: Vec<(u32, Vec<u8>, Vec<u8>)> = distinct(setup.io_slots.iter().map(|s| s.api))
+        .into_iter()
+        .map(|api| (api, Vec::new(), Vec::new()))
+        .collect();
+    if apis.is_empty() {
+        apis.push((0, Vec::new(), Vec::new()));
+    }
+    let mut frame_offset: usize = 0;
+    for (is_iocs, listed) in [(false, provides), (true, consumes)] {
+        for slot in setup.io_slots.iter().filter(|s| listed(s)) {
+            let (_, objects, iocs) = apis
+                .iter_mut()
+                .find(|(api, ..)| *api == slot.api)
+                .expect("every slot's API was collected above");
+            let list = if is_iocs { iocs } else { objects };
+            iocr_api_object(list, slot.slot, slot.subslot, frame_offset as u16);
+            frame_offset += match (is_iocs, iocr_type) {
+                (true, _) => 1,                      // one status byte
+                (false, 1) => slot.input_length + 1, // data + IOPS
+                (false, _) => slot.output_length + 1,
+            };
+        }
     }
 
     // Pad to minimum 40 bytes.
     let data_length = frame_offset.max(40) as u16;
 
     // IOCRAPI: API(4) ++ nbr_io_data(2) ++ io_data[] ++ nbr_iocs(2) ++ iocs[].
-    let api_block_len = 4 + 2 + objects.len() + 2 + iocs.len();
+    let api_block_len: usize = apis
+        .iter()
+        .map(|(_, objects, iocs)| 4 + 2 + objects.len() + 2 + iocs.len())
+        .sum();
     let frame_id = if iocr_type == 1 {
         // Input CR: the controller proposes a frame ID in the RTC1 range.
         0xC000 + iocr_reference
@@ -259,12 +266,15 @@ pub fn iocr_block_req(iocr_type: u16, iocr_reference: u16, setup: &IocrSetup) ->
     out.extend_from_slice(&setup.data_hold_factor.to_be_bytes());
     out.extend_from_slice(&0xC000u16.to_be_bytes()); // IOCRTagHeader
     out.extend_from_slice(&[0u8; 6]); // IOCRMulticastMAC
-    out.extend_from_slice(&1u16.to_be_bytes()); // NumberOfAPIs
-    out.extend_from_slice(&0u32.to_be_bytes()); // API
-    out.extend_from_slice(&num_objects.to_be_bytes());
-    out.extend_from_slice(&objects);
-    out.extend_from_slice(&iocs_count.to_be_bytes());
-    out.extend_from_slice(&iocs);
+    out.extend_from_slice(&(apis.len() as u16).to_be_bytes()); // NumberOfAPIs
+    for (api, objects, iocs) in &apis {
+        out.extend_from_slice(&api.to_be_bytes());
+        for list in [objects, iocs] {
+            let count = (list.len() / IOCR_API_OBJECT_LEN) as u16;
+            out.extend_from_slice(&count.to_be_bytes());
+            out.extend_from_slice(list);
+        }
+    }
     out
 }
 
@@ -293,7 +303,7 @@ pub fn alarm_cr_block(local_alarm_reference: u16, transport: u16, priority: u16)
 }
 
 /// ExpectedSubmoduleBlockReq (0x0104), one block per slot. The submodules are
-/// grouped per (api 0, slot) in first-seen order, the entry's module ident
+/// grouped per slot and API in first-seen order, the entry's module ident
 /// taken from the first submodule; SubmoduleProperties is the type derived
 /// from the IO lengths (0=NO_IO, 1=INPUT, 2=OUTPUT, 3=INPUT_OUTPUT) and the
 /// data-description count is implied by it (NO_IO gets one Input description
@@ -301,68 +311,70 @@ pub fn alarm_cr_block(local_alarm_reference: u16, transport: u16, priority: u16)
 ///
 /// An ExpectedSubmoduleBlockReq describes a single slot: its API entries all
 /// carry the same SlotNumber. The Python original puts every slot into one
-/// block as separate API entries (all API 0); devices that check the
+/// block as separate API entries; devices that check the
 /// SlotNumber within the block reject that connect. Here each slot gets its
-/// own block with one API entry; the entry bytes are the same as before.
+/// own block, with one API entry per API that has a submodule in it.
 pub fn expected_submodule_blocks(setup: &IocrSetup) -> Vec<u8> {
-    // API entries: (slot, module_ident, submodule bytes, submodule count).
-    let mut apis: Vec<(u16, u32, Vec<u8>, u16)> = Vec::new();
-
-    for slot in &setup.io_slots {
-        let submodule_type: u16 = match (slot.input_length > 0, slot.output_length > 0) {
-            (true, true) => 3,
-            (true, false) => 1,
-            (false, true) => 2,
-            (false, false) => 0,
-        };
-
-        let idx = match apis.iter().position(|(s, ..)| *s == slot.slot) {
-            Some(idx) => idx,
-            None => {
-                apis.push((slot.slot, slot.module_ident, Vec::new(), 0));
-                apis.len() - 1
-            }
-        };
-        let entry = &mut apis[idx];
-
-        // ExpectedSubmodule: subslot ++ submodule_ident ++ properties, then
-        // the data descriptions (type, data_length, length_iocs, length_iops).
-        let sub = &mut entry.2;
-        sub.extend_from_slice(&slot.subslot.to_be_bytes());
-        sub.extend_from_slice(&slot.submodule_ident.to_be_bytes());
-        sub.extend_from_slice(&submodule_type.to_be_bytes());
-        let mut dds: Vec<(u16, u16)> = Vec::new(); // (data_description, length)
-        if submodule_type == 0 || submodule_type == 1 || submodule_type == 3 {
-            dds.push((1, slot.input_length as u16)); // Input (0 for NO_IO)
-        }
-        if submodule_type == 2 || submodule_type == 3 {
-            dds.push((2, slot.output_length as u16)); // Output
-        }
-        for (dd, len) in dds {
-            sub.extend_from_slice(&dd.to_be_bytes());
-            sub.extend_from_slice(&len.to_be_bytes());
-            sub.push(1); // length_iocs
-            sub.push(1); // length_iops
-        }
-        entry.3 += 1;
-    }
-
-    // Per slot one block. Body: NumberOfAPIs(1) ++ api ++ slot ++
-    // module_ident ++ module_properties(0) ++ num_submodules ++ submodules.
     let mut out = Vec::new();
-    for (slot, module_ident, submodules, num_submodules) in &apis {
-        let mut body = Vec::with_capacity(16 + submodules.len());
-        body.extend_from_slice(&1u16.to_be_bytes()); // NumberOfAPIs
-        body.extend_from_slice(&0u32.to_be_bytes()); // API
-        body.extend_from_slice(&slot.to_be_bytes());
-        body.extend_from_slice(&module_ident.to_be_bytes());
-        body.extend_from_slice(&0u16.to_be_bytes()); // ModuleProperties
-        body.extend_from_slice(&num_submodules.to_be_bytes());
-        body.extend_from_slice(submodules);
+    for slot in distinct(setup.io_slots.iter().map(|s| s.slot)) {
+        let in_slot = || setup.io_slots.iter().filter(move |s| s.slot == slot);
+        let apis = distinct(in_slot().map(|s| s.api));
+        // Body: NumberOfAPIs, then per API: api ++ slot ++ module_ident ++
+        // module_properties(0) ++ num_submodules ++ submodules.
+        let mut body = (apis.len() as u16).to_be_bytes().to_vec();
+        for api in apis {
+            let submodules: Vec<&IoSlot> = in_slot().filter(|s| s.api == api).collect();
+            body.extend_from_slice(&api.to_be_bytes());
+            body.extend_from_slice(&slot.to_be_bytes());
+            body.extend_from_slice(&submodules[0].module_ident.to_be_bytes());
+            body.extend_from_slice(&0u16.to_be_bytes()); // ModuleProperties
+            body.extend_from_slice(&(submodules.len() as u16).to_be_bytes());
+            for submodule in submodules {
+                expected_submodule(&mut body, submodule);
+            }
+        }
         block_header(&mut out, 0x0104, (body.len() + 2) as u16);
         out.extend_from_slice(&body);
     }
     out
+}
+
+/// The distinct values of `items`, in first-seen order.
+fn distinct<T: PartialEq>(items: impl Iterator<Item = T>) -> Vec<T> {
+    let mut seen = Vec::new();
+    for item in items {
+        if !seen.contains(&item) {
+            seen.push(item);
+        }
+    }
+    seen
+}
+
+/// ExpectedSubmodule: subslot ++ submodule_ident ++ properties, then the data
+/// descriptions (type, data_length, length_iocs, length_iops).
+fn expected_submodule(out: &mut Vec<u8>, slot: &IoSlot) {
+    let submodule_type: u16 = match (slot.input_length > 0, slot.output_length > 0) {
+        (true, true) => 3,
+        (true, false) => 1,
+        (false, true) => 2,
+        (false, false) => 0,
+    };
+    out.extend_from_slice(&slot.subslot.to_be_bytes());
+    out.extend_from_slice(&slot.submodule_ident.to_be_bytes());
+    out.extend_from_slice(&submodule_type.to_be_bytes());
+    let mut dds: Vec<(u16, u16)> = Vec::new(); // (data_description, length)
+    if submodule_type != 2 {
+        dds.push((1, slot.input_length as u16)); // Input (0 for NO_IO)
+    }
+    if submodule_type >= 2 {
+        dds.push((2, slot.output_length as u16)); // Output
+    }
+    for (dd, len) in dds {
+        out.extend_from_slice(&dd.to_be_bytes());
+        out.extend_from_slice(&len.to_be_bytes());
+        out.push(1); // length_iocs
+        out.push(1); // length_iops
+    }
 }
 
 /// [`expected_submodule_blocks`] under its former name. The bytes are the

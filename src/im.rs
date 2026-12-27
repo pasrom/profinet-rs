@@ -455,6 +455,7 @@ impl SlotInfo {
     /// [`crate::gsdml::GsdmlDevice::build_io_slots_from_device`].
     pub fn to_device_slot(&self) -> crate::gsdml::DeviceSlot {
         crate::gsdml::DeviceSlot {
+            api: self.api,
             slot: self.slot,
             subslot: self.subslot,
             module_ident: self.module_ident,

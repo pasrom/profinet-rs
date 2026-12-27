@@ -151,6 +151,8 @@ pub struct GsdmlSubmodule {
     pub submodule_ident: u32,
     pub input_length: usize,
     pub output_length: usize,
+    /// API of the enclosing ApplicationProcessAPI element, 0 without one.
+    pub api: u32,
 }
 
 /// One ModuleItemRef/SubmoduleItemRef: the reference keeps these as three
@@ -209,6 +211,8 @@ pub struct IoSlot {
     pub input_length: usize,
     /// Output data length in bytes (controller -> device). 0 = no output.
     pub output_length: usize,
+    /// API (application process) the submodule belongs to.
+    pub api: u32,
 }
 
 /// Slot/subslot discovered from a device (SlotInfo view), the input to
@@ -217,6 +221,7 @@ pub struct IoSlot {
 pub struct DeviceSlot {
     pub slot: u16,
     pub subslot: u16,
+    pub api: u32,
     pub module_ident: u32,
     pub submodule_ident: u32,
 }
@@ -283,6 +288,7 @@ impl GsdmlDevice {
                 submodule_ident: sub.submodule_ident,
                 input_length: sub.input_length,
                 output_length: sub.output_length,
+                api: sub.api,
             });
         }
 
@@ -295,6 +301,7 @@ impl GsdmlDevice {
                 submodule_ident: sys_sub.submodule_ident,
                 input_length: 0,
                 output_length: 0,
+                api: 0,
             });
         }
 
@@ -324,6 +331,7 @@ impl GsdmlDevice {
                         submodule_ident: sub.submodule_ident,
                         input_length: sub.input_length,
                         output_length: sub.output_length,
+                        api: sub.api,
                     });
                 }
             } else if !module.useable_submodules.is_empty() {
@@ -370,6 +378,7 @@ impl GsdmlDevice {
                 submodule_ident: cat_sub.submodule_ident,
                 input_length: cat_sub.input_length,
                 output_length: cat_sub.output_length,
+                api: cat_sub.api,
             });
         }
     }
@@ -438,6 +447,7 @@ impl GsdmlDevice {
                     submodule_ident: ds.submodule_ident,
                     input_length,
                     output_length,
+                    api: ds.api,
                 }
             })
             .collect())
@@ -445,8 +455,17 @@ impl GsdmlDevice {
 }
 
 /// Parse a VirtualSubmoduleItem / SubmoduleItem element (_parse_submodule).
+///
+/// The API comes from the ApplicationProcessAPI element around the module and
+/// submodule lists; an attribute on the item itself wins if a file has one.
 fn parse_submodule(elem: Node) -> Result<GsdmlSubmodule, String> {
+    let api = elem.attribute("API").or_else(|| {
+        elem.ancestors()
+            .find(|n| n.tag_name().name() == "ApplicationProcessAPI")
+            .and_then(|n| n.attribute("API"))
+    });
     Ok(GsdmlSubmodule {
+        api: parse_int(api)?,
         id: elem.attribute("ID").unwrap_or("").to_string(),
         submodule_ident: parse_int(elem.attribute("SubmoduleIdentNumber"))?,
         input_length: parse_io_data_size(elem, "Input")?,
