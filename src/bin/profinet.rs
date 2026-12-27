@@ -3087,8 +3087,11 @@ fn start_cyclic_tier(
         ));
     });
     cyclic.start()?;
-    let alarms = match result.device_alarm_ref {
-        Some(device_ref) => {
+    // Outside `finish`, so that a failure in there leaves the alarms
+    // acknowledged while the shutdown below still needs the AR.
+    let mut alarms = None;
+    let mut finish = || -> Result<(), String> {
+        if let Some(device_ref) = result.device_alarm_ref {
             let on_abort = cyclic.ar_abort_handler();
             let on_alarm = |alarm: &AlarmNotification| {
                 emit(&device_alarm_line(
@@ -3102,29 +3105,30 @@ fn start_cyclic_tier(
                     alarm.alarm_sequence_number,
                 ));
             };
-            match start_alarm_listener(iface, cm_mac, dev.mac, device_ref, on_alarm, on_abort) {
-                Ok(l) => Some(l),
-                Err(e) => {
-                    cyclic.stop();
-                    conn.release();
-                    return Err(e);
-                }
-            }
-        }
-        None => {
+            alarms = Some(start_alarm_listener(
+                iface, cm_mac, dev.mac, device_ref, on_alarm, on_abort,
+            )?);
+        } else {
             emit(&warning_line("alarms_not_acknowledged", NO_ALARM_CR));
-            None
         }
+        // PrmEnd only after RT output is flowing: some devices start their
+        // input provider only once they see valid controller frames.
+        conn.prm_end()?;
+        conn.application_ready(APP_READY_TIMEOUT).map(|_| ())
     };
-    // PrmEnd only after RT output is flowing: some devices start their input
-    // provider only once they see valid controller frames.
-    if let Err(e) = conn
-        .prm_end()
-        .and_then(|_| conn.application_ready(APP_READY_TIMEOUT))
-    {
-        cyclic.stop();
-        conn.release();
-        return Err(e);
+    if let Err(e) = finish() {
+        // Frames are on the wire, `--initial-level` included, so this owes the
+        // device the same verified shutdown as every later exit.
+        if !require_safe_output {
+            cyclic.stop();
+            conn.release();
+            return Err(e);
+        }
+        let verified = safe_shutdown(&mut conn, &mut cyclic, output, cycle_ms, "startup_failed");
+        return Err(match safe_shutdown_verdict(verified) {
+            Ok(_) => e,
+            Err(unverified) => format!("{e}; {unverified}"),
+        });
     }
     emit(&cyclic_started_line(
         cycle_ms,
