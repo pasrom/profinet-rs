@@ -91,7 +91,8 @@ pub enum CyclicState {
 /// has begun: [`CyclicController::stop`] applies the registered safe output
 /// and only then sends the STOP frames, so a late or
 /// racing write must not be able to put a command byte back into the image
-/// those frames carry. `Fault`/`Stopped` mean there is no live channel at all.
+/// those frames carry. In `Fault` the frames go on, but they carry the safe
+/// output, and a caller that has not noticed the fault must not undo that.
 fn output_writes_locked(state: CyclicState) -> bool {
     matches!(
         state,
@@ -359,6 +360,9 @@ impl Shared {
         };
         if new_state == CyclicState::Fault {
             self.ever_faulted.store(true, Ordering::SeqCst);
+            // Here rather than in the caller's reaction to the fault: the
+            // transmit loop keeps sending, and the caller may be blocked.
+            self.apply_safe_output();
         }
         if let Some(cb) = self.callbacks(|c| c.on_state_change.clone()) {
             cb(old, new_state);
@@ -652,12 +656,11 @@ impl Shared {
     fn apply_safe_output(&self) {
         if let Some((slot, subslot, data)) = plock(&self.safe_output).clone() {
             let mut builder = plock(&self.output_builder);
-            if let Err(e) = builder.set_data(slot, subslot, &data) {
+            if let Err(e) = write_output(&mut builder, slot, subslot, &data) {
                 drop(builder);
                 self.emit_error(&format!("safe output not applied: {e}"));
                 return;
             }
-            builder.set_iops(slot, subslot, IOXS_GOOD);
             builder.swap();
         }
     }
@@ -694,6 +697,18 @@ impl Shared {
             }
         }
     }
+}
+
+/// Buffer `data` as valid output of a submodule.
+fn write_output(
+    builder: &mut CyclicDataBuilder,
+    slot: u16,
+    subslot: u16,
+    data: &[u8],
+) -> Result<(), String> {
+    builder.set_data(slot, subslot, data)?;
+    builder.set_iops(slot, subslot, IOXS_GOOD);
+    Ok(())
 }
 
 /// What an AR abort is reported as, by the controller and its callers alike.
@@ -982,14 +997,36 @@ impl CyclicController {
     /// Set output data for the next cycle (any thread; double-buffered).
     /// Errors if the controller is in FAULT or STOPPED state.
     pub fn set_output_data(&self, slot: u16, subslot: u16, data: &[u8]) -> Result<(), String> {
+        // Checked with the builder held: a transition to a locked state writes
+        // the safe image after changing the state, so it either refuses this
+        // write or overwrites it.
+        let mut builder = plock(&self.shared.output_builder);
         let state = self.state();
         if output_writes_locked(state) {
             return Err(format!("Cannot set output data in {state} state"));
         }
-        let mut builder = plock(&self.shared.output_builder);
-        builder.set_data(slot, subslot, data)?;
-        builder.set_iops(slot, subslot, IOXS_GOOD);
-        Ok(())
+        write_output(&mut builder, slot, subslot, data)
+    }
+
+    /// Put the image registered with [`CyclicController::set_safe_output`] on
+    /// the wire from the next cycle on.
+    ///
+    /// Allowed in FAULT, where [`CyclicController::set_output_data`] is not,
+    /// so a shutdown can command it whatever state it finds.
+    pub fn drive_safe_output(&self) -> Result<(), String> {
+        let Some((slot, subslot, data)) = plock(&self.shared.safe_output).clone() else {
+            return Err("no safe output image registered".to_string());
+        };
+        let state = self.state();
+        if matches!(state, CyclicState::Stopping | CyclicState::Stopped) {
+            return Err(format!("Cannot drive the safe output in {state} state"));
+        }
+        write_output(
+            &mut plock(&self.shared.output_builder),
+            slot,
+            subslot,
+            &data,
+        )
     }
 
     /// PNIOStatus of an AR abort signalled by the device, or None. While it is
@@ -1163,6 +1200,9 @@ impl CyclicController {
     /// this image into the frame buffer and sends it in RUN frames BEFORE the
     /// STOP frames go out, so a stop can never latch a stale unsafe byte on
     /// the device (a device holds the last output state it received).
+    ///
+    /// Entering FAULT applies it as well, at once. It stays in effect when the
+    /// link recovers, until the next [`CyclicController::set_output_data`].
     pub fn set_safe_output(&self, slot: u16, subslot: u16, data: &[u8]) {
         *plock(&self.shared.safe_output) = Some((slot, subslot, data.to_vec()));
     }
@@ -1752,6 +1792,24 @@ mod tests {
         c.set_output_data(1, 1, &[0x00; 4]).unwrap();
         c.stop_safe(1, 1, &[0x00; 4]);
         assert_eq!(send_bytes(&c), [0x00; 4]);
+    }
+
+    #[test]
+    fn the_safe_image_reaches_the_wire_in_fault() {
+        let c = controller();
+        c.set_safe_output(1, 1, &[0; 4]);
+        c.set_output_data(1, 1, &[1; 4]).unwrap();
+        c.shared.transition(CyclicState::Running);
+        c.shared.next_output_frame(None);
+        assert_eq!(send_bytes(&c), [1; 4]);
+
+        // Entering FAULT is enough, whether or not the caller reacts to it.
+        c.shared.transition(CyclicState::Fault);
+        assert_eq!(send_bytes(&c), [0; 4]);
+        assert!(c.set_output_data(1, 1, &[1; 4]).is_err());
+        c.drive_safe_output().unwrap();
+        c.shared.next_output_frame(None);
+        assert_eq!(send_bytes(&c), [0; 4]);
     }
 
     /// (first data byte, ProviderRun set) of every frame of a shutdown whose
