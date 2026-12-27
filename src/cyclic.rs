@@ -316,6 +316,9 @@ struct Shared {
     /// before the STOP frames are built; see
     /// [`CyclicController::set_safe_output`].
     safe_output: Mutex<Option<(u16, u16, Vec<u8>)>>,
+    /// PNIOStatus of an AR abort the device signalled with an RTA ERROR PDU.
+    /// Sticky until the next `start`: an aborted AR does not come back.
+    abort_status: Mutex<Option<u32>>,
 }
 
 impl Shared {
@@ -340,6 +343,11 @@ impl Shared {
             let mut state = plock(&self.state);
             let old = *state;
             if old == new_state {
+                return;
+            }
+            // Decided under the state lock, so an abort arriving next to a
+            // late input frame cannot be overtaken by the recovery.
+            if new_state == CyclicState::Running && plock(&self.abort_status).is_some() {
                 return;
             }
             *state = new_state;
@@ -619,6 +627,20 @@ impl Shared {
         }
     }
 
+    /// Record that the device aborted the AR, see
+    /// [`CyclicController::ar_abort_handler`].
+    fn notify_ar_abort(&self, status: u32) {
+        *plock(&self.abort_status) = Some(status);
+        if matches!(
+            *plock(&self.state),
+            CyclicState::Idle | CyclicState::Stopping | CyclicState::Stopped
+        ) {
+            return;
+        }
+        self.transition(CyclicState::Fault);
+        self.emit_error(&ar_abort_message(status));
+    }
+
     /// Force the registered safe output image (if any) into the output
     /// builder's write AND send buffers, so the very next frame built —
     /// STOP frames included — carries it instead of whatever unsafe byte
@@ -656,6 +678,11 @@ impl Shared {
             }
         }
     }
+}
+
+/// What an AR abort is reported as, by the controller and its callers alike.
+pub fn ar_abort_message(status: u32) -> String {
+    format!("AR aborted by device (PNIOStatus=0x{status:08X})")
 }
 
 /// Transmit loop - sends output frames at cycle rate, as `_tx_loop`. Owns
@@ -865,6 +892,7 @@ impl CyclicController {
                 callbacks: Mutex::new(Callbacks::default()),
                 stats: Mutex::new(CyclicStats::new()),
                 safe_output: Mutex::new(None),
+                abort_status: Mutex::new(None),
             }),
             tx_thread: None,
             rx_thread: None,
@@ -946,6 +974,22 @@ impl CyclicController {
         builder.set_data(slot, subslot, data)?;
         builder.set_iops(slot, subslot, IOXS_GOOD);
         Ok(())
+    }
+
+    /// PNIOStatus of an AR abort signalled by the device, or None. While it is
+    /// set the controller stays in FAULT, even if frames keep arriving.
+    pub fn abort_status(&self) -> Option<u32> {
+        *plock(&self.shared.abort_status)
+    }
+
+    /// Handler for an AR abort by the device (RTA ERROR PDU), for
+    /// [`crate::alarm_listener::AlarmListener::add_abort_callback`]. It takes
+    /// the PNIOStatus, enters FAULT whatever `max_consecutive_timeouts` says
+    /// and reports through [`CyclicController::on_error`]; without it nobody
+    /// would learn that the AR the frames go into is gone.
+    pub fn ar_abort_handler(&self) -> impl Fn(u32) + Send + Sync + 'static {
+        let shared = Arc::clone(&self.shared);
+        move |status| shared.notify_ar_abort(status)
     }
 
     /// Latest input data from the device for a slot/subslot, or None if
@@ -1056,7 +1100,14 @@ impl CyclicController {
         ) {
             return Err(format!("Cannot start from {state} state"));
         }
+        if state == CyclicState::Idle {
+            // Clearing it below would hide an AR that is already gone.
+            if let Some(status) = self.abort_status() {
+                return Err(format!("{} before start", ar_abort_message(status)));
+            }
+        }
 
+        *plock(&self.shared.abort_status) = None;
         self.shared.transition(CyclicState::Starting);
         self.shared.running.store(true, Ordering::SeqCst);
         plock(&self.shared.stats).reset();
@@ -1684,5 +1735,34 @@ mod tests {
         c.set_output_data(1, 1, &[0x00; 4]).unwrap();
         c.stop_safe(1, 1, &[0x00; 4]);
         assert_eq!(send_bytes(&c), [0x00; 4]);
+    }
+
+    #[test]
+    fn an_ar_abort_faults_for_good_and_is_reported() {
+        let c = controller();
+        let errors = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&errors);
+        c.on_error(move |msg| plock(&sink).push(msg.to_string()));
+        c.shared.transition(CyclicState::Running);
+
+        c.ar_abort_handler()(0xCF81_FD05);
+        assert_eq!(c.state(), CyclicState::Fault);
+        assert_eq!(c.abort_status(), Some(0xCF81_FD05));
+        assert_eq!(
+            *plock(&errors),
+            ["AR aborted by device (PNIOStatus=0xCF81FD05)"]
+        );
+        // A frame still in flight must not make the dead AR look alive.
+        c.process_input_frame(&device_frame(true));
+        assert_eq!(c.state(), CyclicState::Fault);
+    }
+
+    #[test]
+    fn an_ar_abort_before_start_refuses_the_start() {
+        let mut c = controller();
+        c.ar_abort_handler()(0xCF81_FD05);
+        assert_eq!(c.state(), CyclicState::Idle);
+        let err = c.start().unwrap_err();
+        assert!(err.contains("0xCF81FD05"), "{err}");
     }
 }

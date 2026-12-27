@@ -29,7 +29,7 @@ use profinet_rs::capture_check;
 use profinet_rs::connect::{
     apply_dap_ident, apply_zero_io_exclusion, IocrSetup, CONTROLLER_ALARM_REF,
 };
-use profinet_rs::cyclic::{CyclicController, CyclicState};
+use profinet_rs::cyclic::{ar_abort_message, CyclicController, CyclicState};
 use profinet_rs::dcp;
 use profinet_rs::gsdml::{load_gsdml, IoSlot};
 use profinet_rs::im;
@@ -1279,7 +1279,8 @@ fn print_im3(im3: im::InM3) {
 const NO_ALARM_CR: &str = "no AlarmCRBlockRes in the connect response: alarms are not acknowledged";
 
 /// Start acknowledging the device's alarms on the IO AR, calling `on_alarm`
-/// from the listener thread for each one.
+/// from the listener thread for each one, and `on_abort` with the PNIOStatus
+/// when the device ends the AR.
 ///
 /// A device repeats an alarm until it is transport-acknowledged and then
 /// confirmed with an AlarmAck, and aborts the AR when that never happens.
@@ -1291,6 +1292,7 @@ fn start_alarm_listener(
     device_mac: [u8; 6],
     device_ref: u16,
     on_alarm: impl Fn(&AlarmNotification) + Send + 'static,
+    on_abort: impl Fn(u32) + Send + 'static,
 ) -> Result<AlarmListener, String> {
     let mut listener = AlarmListener::new(
         AlarmEndpoint {
@@ -1303,6 +1305,7 @@ fn start_alarm_listener(
         Some(cm_mac),
     );
     listener.add_callback(on_alarm);
+    listener.add_abort_callback(on_abort);
     listener
         .start()
         .map_err(|e| format!("alarm listener: {e}"))?;
@@ -1468,7 +1471,8 @@ fn cmd_cyclic(
 
     let _alarms = match result.device_alarm_ref {
         Some(device_ref) => {
-            match start_alarm_listener(iface, cm_mac, dev.mac, device_ref, |alarm| {
+            let on_abort = cyclic.ar_abort_handler();
+            let on_alarm = |alarm: &AlarmNotification| {
                 println!(
                     "  alarm: {} slot {}/{} seq {}",
                     alarm.alarm_type_name(),
@@ -1476,7 +1480,8 @@ fn cmd_cyclic(
                     alarm.subslot_number,
                     alarm.alarm_sequence_number
                 );
-            }) {
+            };
+            match start_alarm_listener(iface, cm_mac, dev.mac, device_ref, on_alarm, on_abort) {
                 Ok(listener) => Some(listener),
                 Err(e) => {
                     cyclic.stop();
@@ -1517,6 +1522,10 @@ fn cmd_cyclic(
     loop {
         thread::sleep(Duration::from_secs(1));
         let elapsed = start.elapsed().as_secs_f64();
+        if let Some(status) = cyclic.abort_status() {
+            cyclic.stop();
+            return Err(ar_abort_message(status));
+        }
         if duration > 0 && elapsed >= duration as f64 {
             break;
         }
@@ -3064,7 +3073,8 @@ fn start_cyclic_tier(
     cyclic.start()?;
     let alarms = match result.device_alarm_ref {
         Some(device_ref) => {
-            let listener = start_alarm_listener(iface, cm_mac, dev.mac, device_ref, |alarm| {
+            let on_abort = cyclic.ar_abort_handler();
+            let on_alarm = |alarm: &AlarmNotification| {
                 emit(&device_alarm_line(
                     host_unix_us(),
                     alarm.alarm_type,
@@ -3075,8 +3085,8 @@ fn start_cyclic_tier(
                     alarm.subslot_number,
                     alarm.alarm_sequence_number,
                 ));
-            });
-            match listener {
+            };
+            match start_alarm_listener(iface, cm_mac, dev.mac, device_ref, on_alarm, on_abort) {
                 Ok(l) => Some(l),
                 Err(e) => {
                     cyclic.stop();
