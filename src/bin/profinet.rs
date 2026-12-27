@@ -3146,10 +3146,13 @@ fn start_cyclic_tier(
 /// controller driving the frames, the listener acknowledging the device's
 /// alarms (none when the device set up no alarm CR), and the submodule that
 /// carries the output image.
+///
+/// The fields drop in this order: the controller ends the exchange while the
+/// AR still exists, then the connection releases it.
 struct CyclicTier {
-    conn: RpcConn,
     cyclic: CyclicController,
     alarms: Option<AlarmListener>,
+    conn: RpcConn,
     output: OutputAddress,
 }
 
@@ -3450,12 +3453,14 @@ fn cmd_serve(
     // Optional cyclic tier. The controller is bound for the life of the loop:
     // dropping it stops the frames. `conn` is rebound onto the IO AR in that
     // case, so acyclic requests keep working over the same AR.
-    let mut cyclic_ctl: Option<CyclicController> = None;
-    // Held for the life of the session: dropping it stops acknowledging
-    // alarms, and the device then aborts the AR on its next one.
-    let mut _alarm_listener: Option<AlarmListener> = None;
-    let mut output = OutputAddress::default();
-    let mut conn = match &cyclic {
+    //
+    // The listener is held for the life of the session: dropping it stops
+    // acknowledging alarms, and the device then aborts the AR on its next one.
+    //
+    // The order of the bindings matters on a panic. They are dropped last to
+    // first, so the controller sends its safe image and STOP frames while the
+    // AR still exists, and only then `conn` releases it.
+    let (mut conn, _alarm_listener, mut cyclic_ctl, output) = match &cyclic {
         Some(c) => {
             emit(&warning_line(
                 "io_controller_mode",
@@ -3480,12 +3485,9 @@ fn cmd_serve(
                 &c.prm_writes,
                 timeout,
             )?;
-            cyclic_ctl = Some(tier.cyclic);
-            _alarm_listener = tier.alarms;
-            output = tier.output;
-            tier.conn
+            (tier.conn, tier.alarms, Some(tier.cyclic), tier.output)
         }
-        None => conn,
+        None => (conn, None, None, OutputAddress::default()),
     };
 
     let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
