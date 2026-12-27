@@ -630,6 +630,11 @@ fn parse_index(s: &str) -> Result<u16, String> {
 /// `bytes.fromhex(data.replace(" ", ""))`).
 fn parse_hex(s: &str) -> Result<Vec<u8>, String> {
     let cleaned: String = s.chars().filter(|c| !c.is_whitespace()).collect();
+    // The pairs below are cut by byte offset, which only falls between
+    // characters while every character is one byte long.
+    if !cleaned.is_ascii() {
+        return Err(format!("invalid hex {s:?}"));
+    }
     if !cleaned.len().is_multiple_of(2) {
         return Err(format!("odd-length hex string {s:?}"));
     }
@@ -6489,5 +6494,12 @@ mod tests {
         let t1 = Instant::now();
         serve_pace(&mut last, gap);
         assert!(t1.elapsed() >= Duration::from_millis(30), "did not pace");
+    }
+
+    #[test]
+    fn hex_with_multi_byte_characters_is_an_error() {
+        for bad in ["a\u{20ac}", "\u{e4}", "0x\u{1f600}"] {
+            assert!(parse_hex(bad).is_err(), "{bad:?}");
+        }
     }
 }
