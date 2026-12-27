@@ -4088,7 +4088,7 @@ fn safe_shutdown_verdict(verified: bool) -> Result<i32, String> {
 /// Drive the safe image 0x00 (no levels, no edges), hold it on the wire for
 /// well over 3 output cycles so the device definitely receives it, verify via
 /// a 0x8029 read that the output image really is the safe one, THEN stop the
-/// cyclic frames (forced to 0x00 via [`CyclicController::stop_safe`]) and
+/// cyclic frames (which end on the safe image, see [`CyclicController::stop`]) and
 /// release the AR. While that is not yet verified the AR is kept up for
 /// several rounds, re-commanding 0x00 each round — stopping early would
 /// remove the only channel actively driving it. Returns whether it was
@@ -4103,51 +4103,17 @@ fn safe_shutdown(
     cycle_ms: u16,
     reason: &str,
 ) -> bool {
-    let mut verified = false;
-    let mut readback = String::new();
-    'rounds: for _round in 0..3 {
-        // (Re-)command the safe image, retrying the write: the cyclic
-        // frames are the only channel driving the output back to it.
-        for attempt in 0..3 {
-            if attempt > 0 {
-                thread::sleep(Duration::from_millis(50));
-            }
-            match cyclic.set_output_data(out_slot, out_subslot, &[0x00]) {
-                Ok(()) => break,
-                Err(e) => emit(&error_msg_line(&format!(
-                    "safe shutdown set_output_data failed: {e}"
-                ))),
-            }
-        }
-        // >= 3 output cycles of the safe image on the wire, with a floor
-        // for tiny cycles.
-        thread::sleep(Duration::from_millis((cycle_ms as u64 * 5).max(100)));
-        for attempt in 0..3 {
-            if attempt > 0 {
-                thread::sleep(Duration::from_millis(100));
-            }
-            match conn.read_raw(0x8029, out_slot, out_subslot, 128) {
-                Ok(d) => {
-                    readback = hex_encode(&d);
-                    // Only OUR commanded data counts as proof: if the device
-                    // fell back to substitutes our image is not in effect, so
-                    // a 0x00 read back proves nothing.
-                    if !output_substitute_active(&d)
-                        && parse_output_control_byte(&d).is_some_and(|b| b == SAFE_OUTPUT_BYTE)
-                    {
-                        verified = true;
-                        break 'rounds;
-                    }
-                }
-                Err(e) => emit_read_error("safe_shutdown_readback", &e),
-            }
-        }
-    }
+    let (verified, readback) = drive_and_verify_safe_output(
+        || cyclic.drive_safe_output(),
+        || conn.read_raw(0x8029, out_slot, out_subslot, 128),
+        cycle_ms,
+        thread::sleep,
+    );
     emit(&safe_shutdown_line(reason, verified, &readback));
     if !verified {
         emit(&alarm_line(reason, &readback));
     }
-    cyclic.stop_safe(out_slot, out_subslot, &[0x00]);
+    cyclic.stop();
     let stats = cyclic.stats();
     emit(&stopped_stats_line(
         stats.frames_sent,
@@ -4156,6 +4122,59 @@ fn safe_shutdown(
     ));
     conn.release();
     verified
+}
+
+/// The part of [`safe_shutdown`] that proves something: command the safe image
+/// through `drive`, hold it, and read the output back until the device shows
+/// it applies our data. Returns whether it did, and the last readback as hex.
+///
+/// Every round commands before it reads. The readback can take its full
+/// timeout on a dead RPC path, and the frames have to carry the safe image
+/// during that time, not after it.
+fn drive_and_verify_safe_output(
+    mut drive: impl FnMut() -> Result<(), String>,
+    mut read_back: impl FnMut() -> Result<Vec<u8>, String>,
+    cycle_ms: u16,
+    sleep: impl Fn(Duration),
+) -> (bool, String) {
+    let mut readback = String::new();
+    for _round in 0..3 {
+        if let Err(e) = drive() {
+            emit(&error_msg_line(&format!(
+                "safe shutdown could not drive the safe output: {e}"
+            )));
+        }
+        // >= 3 output cycles of the safe image on the wire, with a floor
+        // for tiny cycles.
+        sleep(Duration::from_millis((cycle_ms as u64 * 5).max(100)));
+        for attempt in 0..3 {
+            if attempt > 0 {
+                sleep(Duration::from_millis(100));
+            }
+            match read_back() {
+                Ok(d) => {
+                    readback = hex_encode(&d);
+                    // Only OUR commanded data counts as proof: if the device
+                    // fell back to substitutes our image is not in effect, so
+                    // a 0x00 read back proves nothing.
+                    if !output_substitute_active(&d)
+                        && parse_output_control_byte(&d).is_some_and(|b| b == SAFE_OUTPUT_BYTE)
+                    {
+                        return (true, readback);
+                    }
+                }
+                Err(e) => {
+                    emit_read_error("safe_shutdown_readback", &e);
+                    // No answer took a full timeout; asking the same again
+                    // only delays the exit. A refusal may still change.
+                    if is_transport_failure(&e) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    (false, readback)
 }
 
 /// The `serve` options that only mean something for the AR `--cyclic` opens.
@@ -6510,6 +6529,31 @@ mod tests {
     fn hex_with_multi_byte_characters_is_an_error() {
         for bad in ["a\u{20ac}", "\u{e4}", "0x\u{1f600}"] {
             assert!(parse_hex(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn safe_shutdown_commands_the_safe_image_before_every_readback() {
+        // A refusal is worth asking again within a round, silence is not.
+        for (answer, round) in [
+            ("PNIO error status 0xDE80C200", "drrr"),
+            ("No response from device", "dr"),
+        ] {
+            let calls = std::cell::RefCell::new(String::new());
+            let (verified, _) = drive_and_verify_safe_output(
+                || {
+                    calls.borrow_mut().push('d');
+                    Ok(())
+                },
+                || {
+                    calls.borrow_mut().push('r');
+                    Err(answer.to_string())
+                },
+                4,
+                |_| {},
+            );
+            assert!(!verified);
+            assert_eq!(calls.into_inner(), round.repeat(3));
         }
     }
 }
