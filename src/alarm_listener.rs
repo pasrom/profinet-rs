@@ -551,6 +551,18 @@ impl AlarmChannel {
         }
     }
 
+    /// Classify an incoming PDU. Whenever it moves our send window, by a pure
+    /// ACK or by one piggybacked on a DATA PDU, the AlarmAck in flight is
+    /// acknowledged: retransmitting it would only hold up the queued ones.
+    fn on_pdu(&mut self, header: &RtaHeader) -> RtaAction {
+        let sent = self.seq.send_seq_num();
+        let action = self.seq.on_pdu(header);
+        if self.seq.send_seq_num() != sent {
+            self.pending = None;
+        }
+        action
+    }
+
     /// Retransmit an unacknowledged AlarmAck when its deadline passes, or send
     /// the next queued one once the window is free. Giving up after the
     /// configured retries is silent; the device may then abort the AR.
@@ -740,9 +752,8 @@ impl AlarmListener {
                 }
                 let channel = if is_high { &mut high_ch } else { &mut low };
 
-                let action = channel.seq.on_pdu(&rta);
+                let action = channel.on_pdu(&rta);
                 if action == RtaAction::OurDataAcked {
-                    channel.pending = None;
                     continue;
                 }
                 if action == RtaAction::SendNack {
@@ -823,5 +834,37 @@ impl AlarmListener {
 impl Drop for AlarmListener {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn data_pdu(send_seq_num: u16, ack_seq_num: u16) -> RtaHeader {
+        RtaHeader {
+            alarm_dst_endpoint: 1,
+            alarm_src_endpoint: 2,
+            pdu_type: RtaHeader::encode_pdu_type(RtaHeader::VERSION_1, RtaHeader::RTA_TYPE_DATA),
+            add_flags: 0x11,
+            send_seq_num,
+            ack_seq_num,
+            var_part_len: 0,
+        }
+    }
+
+    #[test]
+    fn a_piggybacked_ack_ends_the_retransmission_of_our_alarm_ack() {
+        let mut channel = AlarmChannel::new(false);
+        assert_eq!(channel.on_pdu(&data_pdu(0xFFFF, 0xFFFE)), RtaAction::Accept);
+        let (sent, _) = channel.seq.data_seq_pair();
+        channel.pending = Some((Vec::new(), Instant::now(), 3));
+
+        // The next alarm without an ACK for ours leaves it in flight.
+        assert_eq!(channel.on_pdu(&data_pdu(0, 0xFFFE)), RtaAction::Accept);
+        assert!(channel.pending.is_some());
+        // The one after acknowledges it.
+        assert_eq!(channel.on_pdu(&data_pdu(1, sent)), RtaAction::Accept);
+        assert!(channel.pending.is_none());
     }
 }
