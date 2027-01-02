@@ -344,16 +344,31 @@ impl Shared {
     }
 
     fn transition(&self, new_state: CyclicState) {
+        self.transition_if(new_state, |_| true);
+    }
+
+    /// [`Shared::transition`], but only out of a state `allowed` accepts,
+    /// decided under the state lock: `stop` may move it at any moment. Returns
+    /// whether the controller is in `new_state` because of this call or was in
+    /// it already, and false where `allowed` refused.
+    fn transition_if(
+        &self,
+        new_state: CyclicState,
+        allowed: impl FnOnce(CyclicState) -> bool,
+    ) -> bool {
         let old = {
             let mut state = plock(&self.state);
             let old = *state;
+            if !allowed(old) {
+                return false;
+            }
             if old == new_state {
-                return;
+                return true;
             }
             // Decided under the state lock, so an abort arriving next to a
             // late input frame cannot be overtaken by the recovery.
             if new_state == CyclicState::Running && plock(&self.abort_status).is_some() {
-                return;
+                return false;
             }
             *state = new_state;
             old
@@ -367,6 +382,7 @@ impl Shared {
         if let Some(cb) = self.callbacks(|c| c.on_state_change.clone()) {
             cb(old, new_state);
         }
+        true
     }
 
     fn emit_error(&self, message: &str) {
@@ -483,8 +499,8 @@ impl Shared {
 
         // If in FAULT and we got a VALID frame, recover to RUNNING. Invalid
         // frames must not mask a dead link.
-        if valid && *plock(&self.state) == CyclicState::Fault {
-            self.transition(CyclicState::Running);
+        if valid {
+            self.transition_if(CyclicState::Running, |state| state == CyclicState::Fault);
         }
 
         // Cycle counter tracking
@@ -626,9 +642,8 @@ impl Shared {
         // Check for FAULT transition
         if self.max_consecutive_timeouts > 0
             && consecutive >= self.max_consecutive_timeouts
-            && *plock(&self.state) == CyclicState::Running
+            && self.transition_if(CyclicState::Fault, |state| state == CyclicState::Running)
         {
-            self.transition(CyclicState::Fault);
             self.emit_error(&format!(
                 "Communication lost: {consecutive} consecutive watchdog timeouts"
             ));
@@ -639,14 +654,14 @@ impl Shared {
     /// [`CyclicController::ar_abort_handler`].
     fn notify_ar_abort(&self, status: u32) {
         *plock(&self.abort_status) = Some(status);
-        if matches!(
-            *plock(&self.state),
-            CyclicState::Idle | CyclicState::Stopping | CyclicState::Stopped
-        ) {
-            return;
+        if self.transition_if(CyclicState::Fault, |state| {
+            !matches!(
+                state,
+                CyclicState::Idle | CyclicState::Stopping | CyclicState::Stopped
+            )
+        }) {
+            self.emit_error(&ar_abort_message(status));
         }
-        self.transition(CyclicState::Fault);
-        self.emit_error(&ar_abort_message(status));
     }
 
     /// Force the registered safe output image (if any) into the output
@@ -837,14 +852,14 @@ fn rx_loop(shared: Arc<Shared>, mut sock: impl PacketSource) {
                 // truthful state, not a pessimistic one.
                 if shared.running.load(Ordering::SeqCst) {
                     shared.emit_error(&format!("RX error: {e}"));
-                    // Only a link that was up can die. `stop` moves the state
-                    // to Stopping before it clears the run flag, so a socket
-                    // torn down in that window would otherwise be recorded as
-                    // a fault on an orderly shutdown. Same guard the watchdog
-                    // escalation uses.
-                    if *plock(&shared.state) == CyclicState::Running {
-                        shared.transition(CyclicState::Fault);
-                    }
+                    // `stop` moves the state to Stopping before it clears the
+                    // run flag, so a socket torn down in that window would
+                    // otherwise be recorded as a fault on an orderly shutdown.
+                    // Starting counts as up: this thread runs before `start`
+                    // reports RUNNING.
+                    shared.transition_if(CyclicState::Fault, |state| {
+                        !matches!(state, CyclicState::Stopping | CyclicState::Stopped)
+                    });
                 }
                 break;
             }
@@ -1190,8 +1205,14 @@ impl CyclicController {
                 .map_err(|e| format!("failed to spawn RX thread: {e}"))?,
         );
 
-        self.shared.transition(CyclicState::Running);
+        self.finish_start();
         Ok(())
+    }
+
+    /// Report RUNNING, unless a thread already left STARTING for FAULT.
+    fn finish_start(&self) {
+        self.shared
+            .transition_if(CyclicState::Running, |state| state == CyclicState::Starting);
     }
 
     /// Register the safe output image (typically an all-zero control
@@ -1564,6 +1585,33 @@ mod tests {
             plock(&self.shared.stats).last_receive_time = Instant::now() - self.age;
             (self.step)()
         }
+    }
+
+    #[test]
+    fn a_receive_error_while_starting_is_not_covered_by_running() {
+        let c = controller();
+        c.shared.transition(CyclicState::Starting);
+        c.shared.running.store(true, Ordering::SeqCst);
+        let source = ScriptedSource {
+            shared: Arc::clone(&c.shared),
+            step: Box::new(|| Err("gone".to_string())),
+            passes: 1,
+            age: Duration::ZERO,
+        };
+        rx_loop(Arc::clone(&c.shared), source);
+        assert_eq!(c.state(), CyclicState::Fault);
+
+        c.finish_start();
+        assert_eq!(c.state(), CyclicState::Fault);
+        assert!(c.ever_faulted());
+    }
+
+    #[test]
+    fn a_start_without_an_error_ends_in_running() {
+        let c = controller();
+        c.shared.transition(CyclicState::Starting);
+        c.finish_start();
+        assert_eq!(c.state(), CyclicState::Running);
     }
 
     #[test]
