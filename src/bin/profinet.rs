@@ -1756,24 +1756,32 @@ fn parse_input_data_length(record: &[u8]) -> Option<usize> {
     Some(len)
 }
 
-/// Extract the 1-byte output C_SDU (the control byte) from a
+/// Extract the output data from a
 /// RecordOutputDataObjectElement (index 0x8029) read: BlockHeader (type
 /// 0x0016, 6 B), SubstituteActiveFlag (2 B), LengthIOCS (1 B), LengthIOPS
-/// (1 B), LengthDataItem (2 B), then DataItem = IOCS, data, IOPS. The control
-/// byte is the first data byte, right after the leading IOCS.
+/// (1 B), LengthDataItem (2 B), then DataItem = IOCS, data, IOPS.
+/// LengthDataItem counts the data alone. `None` if there is no data or the
+/// record ends before it does.
 ///
-/// This reports the byte the device is applying, whether it comes from a
+/// This reports the data the device is applying, whether it comes from a
 /// controller or from substitute values — see [`output_substitute_active`] for
 /// that distinction, which matters only to the safe-shutdown verify.
-fn parse_output_control_byte(record: &[u8]) -> Option<u8> {
+fn parse_output_data(record: &[u8]) -> Option<&[u8]> {
     if record.len() < 12 || record[0] != 0x00 || record[1] != 0x16 {
         return None;
     }
-    let len_iocs = record[8] as usize;
-    if be_u16(record, 10) == 0 {
+    let start = 12 + record[8] as usize;
+    let len = be_u16(record, 10) as usize;
+    if len == 0 {
         return None;
     }
-    record.get(12 + len_iocs).copied()
+    record.get(start..start + len)
+}
+
+/// Every output byte of a 0x8029 record is at the safe value. A record whose
+/// data cannot be read in full is not.
+fn output_record_is_safe(record: &[u8]) -> bool {
+    parse_output_data(record).is_some_and(|data| data.iter().all(|&b| b == SAFE_OUTPUT_BYTE))
 }
 
 /// SubstituteActiveFlag of a 0x8029 output record: the device is applying
@@ -1782,7 +1790,7 @@ fn parse_output_control_byte(record: &[u8]) -> Option<u8> {
 /// Asymmetric by design:
 /// * **Ownership gate** (before takeover, nobody holds the AR): substitutes
 ///   are the *expected* state and mean no controller is commanding anything.
-///   The gate therefore judges the byte alone — rejecting substitutes there
+///   The gate therefore judges the data alone — rejecting substitutes there
 ///   would refuse every normal takeover.
 /// * **Safe-shutdown verify** (we hold the AR and drive 0x00): substitutes
 ///   active means our data is NOT in effect, so a 0x00 read back proves
@@ -1851,7 +1859,7 @@ fn ownership_probe_verdict(
     tolerate_missing: bool,
 ) -> (bool, bool) {
     if let Ok(d) = probe {
-        if parse_output_control_byte(d).is_some_and(|b| b == SAFE_OUTPUT_BYTE) {
+        if output_record_is_safe(d) {
             return (true, false);
         }
     }
@@ -1859,6 +1867,46 @@ fn ownership_probe_verdict(
         return (true, true);
     }
     (false, false)
+}
+
+/// Probe every submodule with outputs and return the first whose state forbids
+/// the takeover. The first of `outputs` is the one the session drives
+/// ([`output_submodule`]); only that one gets a `current_output` line, since
+/// the line carries no address.
+fn probe_outputs(
+    outputs: impl Iterator<Item = OutputAddress>,
+    tolerate_missing: bool,
+    mut read_back: impl FnMut(OutputAddress) -> Result<Vec<u8>, String>,
+) -> Option<OutputAddress> {
+    for (i, at) in outputs.enumerate() {
+        let driven = i == 0;
+        let probe = read_back(at);
+        let place = if driven {
+            String::new()
+        } else {
+            format!("slot {} subslot {}: ", at.slot, at.subslot)
+        };
+        match &probe {
+            Ok(d) if driven => emit(&current_output_line(d.len(), &hex_encode(d))),
+            Ok(_) => {}
+            Err(e) => emit_read_error("current_output", &format!("{place}{e}")),
+        }
+        let (output_is_safe, tolerated) = ownership_probe_verdict(&probe, tolerate_missing);
+        if tolerated {
+            emit(&warning_line(
+                "output_record_not_provided",
+                &format!(
+                    "{place}the device does not provide record 0x8029 ({}); taking over with the \
+                     output state unseen",
+                    not_provided_reason(&probe)
+                ),
+            ));
+        }
+        if !output_is_safe {
+            return Some(at);
+        }
+    }
+    None
 }
 
 /// The submodule that carries the output image: the first one with output
@@ -3109,37 +3157,38 @@ fn start_cyclic_tier(
     // unless the device's current output image is already the safe image. A
     // failed read or unparseable record also refuses — never proceed blind.
     //
-    // Requiring the whole byte, not just the level bits, is deliberate: a
+    // Requiring the whole image, not just the level bits, is deliberate: a
     // non-zero byte means someone else is mid-command, and taking the AR from
-    // under them would cut that command short at an arbitrary point.
+    // under them would cut that command short at an arbitrary point. That
+    // holds for every submodule with outputs, since the new AR drives them
+    // all, the ones this session does not command with zeros.
     if require_safe_output {
-        let probe = output.read_back(&mut conn);
-        match &probe {
-            Ok(d) => emit(&current_output_line(d.len(), &hex_encode(d))),
-            Err(e) => emit_read_error("current_output", e),
-        }
-        let (output_is_safe, tolerated) =
-            ownership_probe_verdict(&probe, tolerate_missing_io_records);
-        if tolerated {
-            emit(&warning_line(
-                "output_record_not_provided",
-                &format!(
-                    "the device does not provide record 0x8029 ({}); taking over with the \
-                     output state unseen",
-                    not_provided_reason(&probe)
-                ),
-            ));
-        }
-        if !output_is_safe {
+        let outputs = io_slots
+            .iter()
+            .filter(|s| s.output_length > 0)
+            .map(OutputAddress::from);
+        // Paced: these reads follow each other, and a BUSY answer to one would
+        // be taken for an unknown output state.
+        let unsafe_at = probe_outputs(outputs, tolerate_missing_io_records, |at| {
+            paced_read(
+                &mut conn,
+                at.api,
+                RECORD_OUTPUT_DATA,
+                at.slot,
+                at.subslot,
+                at.record_length(),
+            )
+        });
+        if let Some(at) = unsafe_at {
             conn.release();
             emit(&refused_setup_line(
                 "output is not at the safe image or state unknown; refusing takeover",
             ));
-            return Err(
-                "ownership probe failed: output is not at the safe image or state unknown; \
-                 refusing to take over the cyclic AR"
-                    .to_string(),
-            );
+            return Err(format!(
+                "ownership probe failed: output of slot {} subslot {} is not at the safe image \
+                 or state unknown; refusing to take over the cyclic AR",
+                at.slot, at.subslot
+            ));
         }
     }
 
@@ -3360,12 +3409,27 @@ struct OutputAddress {
     api: u32,
     slot: u16,
     subslot: u16,
+    /// Output data bytes the GSDML declares.
+    length: usize,
 }
 
 impl OutputAddress {
     /// The output image as the device applies it.
     fn read_back(self, conn: &mut RpcConn) -> Result<Vec<u8>, String> {
-        conn.read_raw_api(self.api, RECORD_OUTPUT_DATA, self.slot, self.subslot, 128)
+        conn.read_raw_api(
+            self.api,
+            RECORD_OUTPUT_DATA,
+            self.slot,
+            self.subslot,
+            self.record_length(),
+        )
+    }
+
+    /// Room for the whole 0x8029 record: the data and the substitute value of
+    /// the same size, each with status bytes, plus headers. Never less than
+    /// what small images were always read with.
+    fn record_length(self) -> u32 {
+        (2 * self.length as u32 + 32).max(128)
     }
 }
 
@@ -3375,6 +3439,7 @@ impl From<&IoSlot> for OutputAddress {
             api: s.api,
             slot: s.slot,
             subslot: s.subslot,
+            length: s.output_length,
         }
     }
 }
@@ -4401,9 +4466,7 @@ fn drive_and_verify_safe_output(
                     // Only OUR commanded data counts as proof: if the device
                     // fell back to substitutes our image is not in effect, so
                     // a 0x00 read back proves nothing.
-                    if !output_substitute_active(&d)
-                        && parse_output_control_byte(&d).is_some_and(|b| b == SAFE_OUTPUT_BYTE)
-                    {
+                    if !output_substitute_active(&d) && output_record_is_safe(&d) {
                         return (true, readback);
                     }
                 }
@@ -5639,6 +5702,70 @@ mod tests {
         assert_eq!(ownership_probe_verdict(&Ok(vec![]), true), (true, true));
     }
 
+    /// A 0x8029 record of a controller-driven output with these data bytes.
+    fn output_record(data: &[u8]) -> Vec<u8> {
+        let mut record = vec![0x00, 0x16, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01];
+        record.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        record.push(0x80);
+        record.extend_from_slice(data);
+        record.push(0x80);
+        record
+    }
+
+    #[test]
+    fn a_set_bit_behind_the_first_byte_is_not_safe() {
+        assert!(output_record_is_safe(&output_record(&[0, 0, 0])));
+        assert!(!output_record_is_safe(&output_record(&[0, 0xff])));
+        assert!(!output_record_is_safe(&output_record(&[0, 0, 1])));
+        // Data cut off by a short read proves nothing about the rest.
+        assert!(!output_record_is_safe(&output_record(&[0; 8])[..16]));
+
+        let held = Ok(output_record(&[0, 0xff]));
+        assert_eq!(ownership_probe_verdict(&held, false), (false, false));
+        let (verified, _) = drive_and_verify_safe_output(|| Ok(()), || held.clone(), 4, |_| {});
+        assert!(!verified);
+    }
+
+    #[test]
+    fn the_takeover_probe_covers_every_output_submodule() {
+        let at = |slot| OutputAddress {
+            api: 0,
+            slot,
+            subslot: 1,
+            length: 2,
+        };
+        let probe = |held: u16, tolerate| {
+            let mut seen = Vec::new();
+            let refused = probe_outputs([at(1), at(2), at(3)].into_iter(), tolerate, |a| {
+                seen.push(a.slot);
+                match a.slot {
+                    s if s == held => Ok(output_record(&[0, 1])),
+                    3 => Err(NOT_PROVIDED.into()),
+                    _ => Ok(output_record(&[0, 0])),
+                }
+            });
+            (refused.map(|a| a.slot), seen)
+        };
+        assert_eq!(probe(0, true), (None, vec![1, 2, 3]));
+        assert_eq!(probe(0, false), (Some(3), vec![1, 2, 3]));
+        assert_eq!(probe(1, true), (Some(1), vec![1]));
+        assert_eq!(probe(2, true), (Some(2), vec![1, 2]));
+    }
+
+    #[test]
+    fn the_output_record_read_has_room_for_the_whole_image() {
+        let length = |length| {
+            OutputAddress {
+                length,
+                ..Default::default()
+            }
+            .record_length()
+        };
+        assert_eq!(length(1), 128);
+        // The data item, and the substitute value repeating it.
+        assert!(length(200) as usize >= output_record(&[0; 200]).len() + 2 + 200 + 2);
+    }
+
     #[test]
     fn commanding_needs_a_submodule_with_outputs() {
         let slot = |slot, input_length, output_length| IoSlot {
@@ -5683,13 +5810,13 @@ mod tests {
     const OUTPUT_RECORD: &str = "0016001601000000010100018000800000010203040506070809";
 
     #[test]
-    fn parse_output_control_byte_reads_the_data_item() {
+    fn parse_output_data_reads_the_data_item() {
         let record = parse_hex(OUTPUT_RECORD).unwrap();
-        assert_eq!(parse_output_control_byte(&record), Some(0x00));
+        assert_eq!(parse_output_data(&record), Some(&[0x00][..]));
     }
 
     #[test]
-    fn parse_output_control_byte_walks_a_multi_byte_iocs() {
+    fn parse_output_data_walks_a_multi_byte_iocs() {
         // The DataItem begins after however many IOCS bytes the record
         // declares, so the control byte is at 12 + LengthIOCS, not at a fixed
         // offset. Every other fixture here declares one IOCS byte, where the
@@ -5698,16 +5825,16 @@ mod tests {
         //
         // 3-byte IOCS (0x808080), then the data byte 0xa5, then IOPS.
         let record = parse_hex("0016000d0100000003010001808080a580").unwrap();
-        assert_eq!(parse_output_control_byte(&record), Some(0xa5));
+        assert_eq!(parse_output_data(&record), Some(&[0xa5][..]));
     }
 
     #[test]
-    fn parse_output_control_byte_non_safe_image() {
+    fn parse_output_data_non_safe_image() {
         // The same record with the control byte (after the leading IOCS) set
         // to something other than the safe image.
         let mut record = parse_hex(OUTPUT_RECORD).unwrap();
         record[13] = 0x01;
-        assert_eq!(parse_output_control_byte(&record), Some(0x01));
+        assert_eq!(parse_output_data(&record), Some(&[0x01][..]));
     }
 
     #[test]
@@ -5722,34 +5849,34 @@ mod tests {
             output_substitute_active(&no_controller),
             "no controller attached => device applies substitutes"
         );
-        assert_eq!(parse_output_control_byte(&no_controller), Some(0x00));
+        assert_eq!(parse_output_data(&no_controller), Some(&[0x00][..]));
 
         // With a controller holding the AR the flag is clear, so this byte
         // IS our commanded data — the only thing
         // the safe-shutdown verify may accept as proof of the safe image.
         let ours = parse_hex(OUTPUT_RECORD).unwrap();
         assert!(!output_substitute_active(&ours));
-        assert_eq!(parse_output_control_byte(&ours), Some(0x00));
+        assert_eq!(parse_output_data(&ours), Some(&[0x00][..]));
 
         assert!(!output_substitute_active(&[]));
     }
 
     #[test]
-    fn parse_output_control_byte_rejects_bad_records() {
-        assert_eq!(parse_output_control_byte(&[]), None);
-        assert_eq!(parse_output_control_byte(&[0u8; 11]), None);
+    fn parse_output_data_rejects_bad_records() {
+        assert_eq!(parse_output_data(&[]), None);
+        assert_eq!(parse_output_data(&[0u8; 11]), None);
         // Wrong block type.
         let mut record = parse_hex(OUTPUT_RECORD).unwrap();
         record[1] = 0x15;
-        assert_eq!(parse_output_control_byte(&record), None);
+        assert_eq!(parse_output_data(&record), None);
         // Empty DataItem.
         let mut record = parse_hex(OUTPUT_RECORD).unwrap();
         record[10] = 0;
         record[11] = 0;
-        assert_eq!(parse_output_control_byte(&record), None);
+        assert_eq!(parse_output_data(&record), None);
         // Truncated before the control byte.
         let record = parse_hex(OUTPUT_RECORD).unwrap();
-        assert_eq!(parse_output_control_byte(&record[..13]), None);
+        assert_eq!(parse_output_data(&record[..13]), None);
     }
 
     #[test]
