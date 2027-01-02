@@ -54,6 +54,8 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 /// output image it received, so an ungated hard exit could leave a commanded
 /// bit set with nothing driving it back.
 static SAFE_TO_HARD_EXIT: AtomicBool = AtomicBool::new(false);
+/// Signals closer to the first one than this are taken for duplicates of it.
+const REPEAT_SIGNAL_AFTER: Duration = Duration::from_secs(1);
 const APP_READY_TIMEOUT: Duration = Duration::from_secs(15);
 /// profinet-py hardcodes the CMInitiatorStationName "tp". Match it rather
 /// than inventing one: that is the value this port has been proven
@@ -357,6 +359,9 @@ enum Command {
     },
 
     /// Monitor cyclic IO using GSDML.
+    ///
+    /// Ctrl+C, SIGTERM and SIGHUP end it in an orderly way, also under
+    /// `nohup`. It fails when the cyclic exchange stays down.
     Cyclic {
         /// Station name (e.g. my-device).
         #[arg(value_name = "NAME")]
@@ -1333,6 +1338,11 @@ fn cmd_cyclic(
     validate_cycle_ms(cycle_ms)?;
     let cm_mac = pcap::get_mac(iface)?;
 
+    // So that Ctrl+C or a kill ends in STOP frames and a Release. Only zeros
+    // are ever sent here, so a second signal may exit the process.
+    SAFE_TO_HARD_EXIT.store(true, Ordering::SeqCst);
+    install_shutdown_handler()?;
+
     // Step 1: resolve device via DCP.
     let dev = resolve_device(iface, target, timeout)?;
     let cm_ip = source_address(iface, dev.ip)?;
@@ -1407,6 +1417,7 @@ fn cmd_cyclic(
     // to process the Release before rebinding (cli.py sleeps 0.5s).
     conn.release();
     thread::sleep(Duration::from_millis(500));
+    refuse_if_interrupted()?;
 
     let send_clock_factor: u16 = 32;
     let reduction_ratio = cycle_ms;
@@ -1473,6 +1484,24 @@ fn cmd_cyclic(
             println!("  slot {slot}/{subslot}: IOPS GOOD (0x{iops:02X})");
         }
     });
+    // A persistent error repeats every cycle; say it once.
+    let last_error = Mutex::new(String::new());
+    cyclic.on_error(move |msg| {
+        let mut last = last_error.lock().unwrap_or_else(PoisonError::into_inner);
+        if *last != msg {
+            println!("  error: {msg}");
+            *last = msg.to_string();
+        }
+    });
+    cyclic.on_state_change(|from, to| {
+        if [from, to].contains(&CyclicState::Fault) {
+            println!("  cyclic exchange: {from} -> {to}");
+        }
+    });
+    if let Err(e) = refuse_if_interrupted() {
+        conn.release();
+        return Err(e);
+    }
     cyclic.start()?;
 
     let _alarms = match result.device_alarm_ref {
@@ -1508,7 +1537,10 @@ fn cmd_cyclic(
     // leaving the device to wait out its data-hold timer.
     if let Err(e) = conn.prm_end().and_then(|_| {
         conn.application_ready_unless(APP_READY_TIMEOUT, || {
-            cyclic.abort_status().map(ar_abort_message)
+            cyclic
+                .abort_status()
+                .map(ar_abort_message)
+                .or_else(|| refuse_if_interrupted().err())
         })
     }) {
         cyclic.stop();
@@ -1526,15 +1558,21 @@ fn cmd_cyclic(
 
     println!("\nRunning (Ctrl+C to stop)");
     let start = Instant::now();
-    loop {
-        thread::sleep(Duration::from_secs(1));
+    let mut dead_polls = 0;
+    let ended = loop {
+        sleep_unless_interrupted(Duration::from_secs(1));
         let elapsed = start.elapsed().as_secs_f64();
-        if let Some(status) = cyclic.abort_status() {
-            cyclic.stop();
-            return Err(ar_abort_message(status));
-        }
-        if duration > 0 && elapsed >= duration as f64 {
-            break;
+        dead_polls = match cyclic_abort_reason(cyclic.state(), false) {
+            Some(_) => dead_polls + 1,
+            None => 0,
+        };
+        if let Some(ended) = monitor_end(
+            cyclic.abort_status(),
+            dead_polls,
+            SHUTDOWN.load(Ordering::SeqCst),
+            duration > 0 && elapsed >= duration as f64,
+        ) {
+            break ended;
         }
         let parts: Vec<String> = input_slots
             .iter()
@@ -1560,8 +1598,11 @@ fn cmd_cyclic(
             stats.frames_sent,
             stats.frames_received
         );
-    }
+    };
 
+    if SHUTDOWN.load(Ordering::SeqCst) {
+        println!("\nEnded by a signal.");
+    }
     cyclic.stop();
     let stats = cyclic.stats();
     println!(
@@ -1569,7 +1610,7 @@ fn cmd_cyclic(
         stats.frames_sent, stats.frames_received, stats.frames_missed
     );
     conn.release();
-    Ok(0)
+    ended.map(|()| 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1673,14 +1714,49 @@ fn cyclic_abort_reason(state: CyclicState, ever_faulted: bool) -> Option<&'stati
     }
 }
 
-/// Error out of the `serve` startup once a termination signal arrived. The
-/// command loop is not running yet, so without this the signal would only be
-/// seen after the takeover it was meant to prevent.
+/// Error out of a startup (`serve` or `cyclic`) once a termination signal
+/// arrived. Their loops are not running yet, so without this the signal would
+/// only be seen after the takeover it was meant to prevent.
 fn refuse_if_interrupted() -> Result<(), String> {
     if SHUTDOWN.load(Ordering::SeqCst) {
         return Err("interrupted by a signal during startup".to_string());
     }
     Ok(())
+}
+
+/// Sleep for `period`, in slices short enough for a termination signal to end
+/// it early.
+fn sleep_unless_interrupted(period: Duration) {
+    let until = Instant::now() + period;
+    while !SHUTDOWN.load(Ordering::SeqCst) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        thread::sleep(left.min(Duration::from_millis(50)));
+    }
+}
+
+/// Whether the `cyclic` monitor ends now, and how: `Ok` for a requested end,
+/// `Err` when the exchange is gone. `dead_polls` counts the polls in a row
+/// that found it in FAULT or STOPPED. One is not enough to give up: the link
+/// may recover, and this command drives nothing that a fault endangers.
+fn monitor_end(
+    abort_status: Option<u32>,
+    dead_polls: u32,
+    interrupted: bool,
+    time_is_up: bool,
+) -> Option<Result<(), String>> {
+    if let Some(status) = abort_status {
+        return Some(Err(ar_abort_message(status)));
+    }
+    if interrupted {
+        return Some(Ok(()));
+    }
+    if dead_polls >= 2 || (time_is_up && dead_polls > 0) {
+        return Some(Err("the cyclic exchange is down".to_string()));
+    }
+    time_is_up.then_some(Ok(()))
 }
 
 /// Install the termination handler that raises [`SHUTDOWN`]. With the ctrlc
@@ -1689,12 +1765,19 @@ fn refuse_if_interrupted() -> Result<(), String> {
 /// shutdown instead of killing the process outright and stranding a
 /// held output bit.
 ///
+/// A signal counts as a second one only after [`REPEAT_SIGNAL_AFTER`]: a
+/// supervisor may deliver one request to the process and to its group, and the
+/// duplicate must not cut the shutdown short that the first one started.
+///
 /// A second signal force-exits for the case where the loop is stuck before
 /// its next poll — but only once [`SAFE_TO_HARD_EXIT`] says the output
 /// cannot be left driven (see [`should_hard_exit`]).
 fn install_shutdown_handler() -> Result<(), String> {
     ctrlc::set_handler(|| {
-        let again = SHUTDOWN.swap(true, Ordering::SeqCst);
+        static FIRST: OnceLock<Instant> = OnceLock::new();
+        let first = *FIRST.get_or_init(Instant::now);
+        SHUTDOWN.store(true, Ordering::SeqCst);
+        let again = first.elapsed() >= REPEAT_SIGNAL_AFTER;
         if should_hard_exit(again, SAFE_TO_HARD_EXIT.load(Ordering::SeqCst)) {
             exit(130);
         }
@@ -1756,24 +1839,32 @@ fn parse_input_data_length(record: &[u8]) -> Option<usize> {
     Some(len)
 }
 
-/// Extract the 1-byte output C_SDU (the control byte) from a
+/// Extract the output data from a
 /// RecordOutputDataObjectElement (index 0x8029) read: BlockHeader (type
 /// 0x0016, 6 B), SubstituteActiveFlag (2 B), LengthIOCS (1 B), LengthIOPS
-/// (1 B), LengthDataItem (2 B), then DataItem = IOCS, data, IOPS. The control
-/// byte is the first data byte, right after the leading IOCS.
+/// (1 B), LengthDataItem (2 B), then DataItem = IOCS, data, IOPS.
+/// LengthDataItem counts the data alone. `None` if there is no data or the
+/// record ends before it does.
 ///
-/// This reports the byte the device is applying, whether it comes from a
+/// This reports the data the device is applying, whether it comes from a
 /// controller or from substitute values — see [`output_substitute_active`] for
 /// that distinction, which matters only to the safe-shutdown verify.
-fn parse_output_control_byte(record: &[u8]) -> Option<u8> {
+fn parse_output_data(record: &[u8]) -> Option<&[u8]> {
     if record.len() < 12 || record[0] != 0x00 || record[1] != 0x16 {
         return None;
     }
-    let len_iocs = record[8] as usize;
-    if be_u16(record, 10) == 0 {
+    let start = 12 + record[8] as usize;
+    let len = be_u16(record, 10) as usize;
+    if len == 0 {
         return None;
     }
-    record.get(12 + len_iocs).copied()
+    record.get(start..start + len)
+}
+
+/// Every output byte of a 0x8029 record is at the safe value. A record whose
+/// data cannot be read in full is not.
+fn output_record_is_safe(record: &[u8]) -> bool {
+    parse_output_data(record).is_some_and(|data| data.iter().all(|&b| b == SAFE_OUTPUT_BYTE))
 }
 
 /// SubstituteActiveFlag of a 0x8029 output record: the device is applying
@@ -1782,7 +1873,7 @@ fn parse_output_control_byte(record: &[u8]) -> Option<u8> {
 /// Asymmetric by design:
 /// * **Ownership gate** (before takeover, nobody holds the AR): substitutes
 ///   are the *expected* state and mean no controller is commanding anything.
-///   The gate therefore judges the byte alone — rejecting substitutes there
+///   The gate therefore judges the data alone — rejecting substitutes there
 ///   would refuse every normal takeover.
 /// * **Safe-shutdown verify** (we hold the AR and drive 0x00): substitutes
 ///   active means our data is NOT in effect, so a 0x00 read back proves
@@ -1851,7 +1942,7 @@ fn ownership_probe_verdict(
     tolerate_missing: bool,
 ) -> (bool, bool) {
     if let Ok(d) = probe {
-        if parse_output_control_byte(d).is_some_and(|b| b == SAFE_OUTPUT_BYTE) {
+        if output_record_is_safe(d) {
             return (true, false);
         }
     }
@@ -1859,6 +1950,46 @@ fn ownership_probe_verdict(
         return (true, true);
     }
     (false, false)
+}
+
+/// Probe every submodule with outputs and return the first whose state forbids
+/// the takeover. The first of `outputs` is the one the session drives
+/// ([`output_submodule`]); only that one gets a `current_output` line, since
+/// the line carries no address.
+fn probe_outputs(
+    outputs: impl Iterator<Item = OutputAddress>,
+    tolerate_missing: bool,
+    mut read_back: impl FnMut(OutputAddress) -> Result<Vec<u8>, String>,
+) -> Option<OutputAddress> {
+    for (i, at) in outputs.enumerate() {
+        let driven = i == 0;
+        let probe = read_back(at);
+        let place = if driven {
+            String::new()
+        } else {
+            format!("slot {} subslot {}: ", at.slot, at.subslot)
+        };
+        match &probe {
+            Ok(d) if driven => emit(&current_output_line(d.len(), &hex_encode(d))),
+            Ok(_) => {}
+            Err(e) => emit_read_error("current_output", &format!("{place}{e}")),
+        }
+        let (output_is_safe, tolerated) = ownership_probe_verdict(&probe, tolerate_missing);
+        if tolerated {
+            emit(&warning_line(
+                "output_record_not_provided",
+                &format!(
+                    "{place}the device does not provide record 0x8029 ({}); taking over with the \
+                     output state unseen",
+                    not_provided_reason(&probe)
+                ),
+            ));
+        }
+        if !output_is_safe {
+            return Some(at);
+        }
+    }
+    None
 }
 
 /// The submodule that carries the output image: the first one with output
@@ -3109,37 +3240,38 @@ fn start_cyclic_tier(
     // unless the device's current output image is already the safe image. A
     // failed read or unparseable record also refuses — never proceed blind.
     //
-    // Requiring the whole byte, not just the level bits, is deliberate: a
+    // Requiring the whole image, not just the level bits, is deliberate: a
     // non-zero byte means someone else is mid-command, and taking the AR from
-    // under them would cut that command short at an arbitrary point.
+    // under them would cut that command short at an arbitrary point. That
+    // holds for every submodule with outputs, since the new AR drives them
+    // all, the ones this session does not command with zeros.
     if require_safe_output {
-        let probe = output.read_back(&mut conn);
-        match &probe {
-            Ok(d) => emit(&current_output_line(d.len(), &hex_encode(d))),
-            Err(e) => emit_read_error("current_output", e),
-        }
-        let (output_is_safe, tolerated) =
-            ownership_probe_verdict(&probe, tolerate_missing_io_records);
-        if tolerated {
-            emit(&warning_line(
-                "output_record_not_provided",
-                &format!(
-                    "the device does not provide record 0x8029 ({}); taking over with the \
-                     output state unseen",
-                    not_provided_reason(&probe)
-                ),
-            ));
-        }
-        if !output_is_safe {
+        let outputs = io_slots
+            .iter()
+            .filter(|s| s.output_length > 0)
+            .map(OutputAddress::from);
+        // Paced: these reads follow each other, and a BUSY answer to one would
+        // be taken for an unknown output state.
+        let unsafe_at = probe_outputs(outputs, tolerate_missing_io_records, |at| {
+            paced_read(
+                &mut conn,
+                at.api,
+                RECORD_OUTPUT_DATA,
+                at.slot,
+                at.subslot,
+                at.record_length(),
+            )
+        });
+        if let Some(at) = unsafe_at {
             conn.release();
             emit(&refused_setup_line(
                 "output is not at the safe image or state unknown; refusing takeover",
             ));
-            return Err(
-                "ownership probe failed: output is not at the safe image or state unknown; \
-                 refusing to take over the cyclic AR"
-                    .to_string(),
-            );
+            return Err(format!(
+                "ownership probe failed: output of slot {} subslot {} is not at the safe image \
+                 or state unknown; refusing to take over the cyclic AR",
+                at.slot, at.subslot
+            ));
         }
     }
 
@@ -3360,12 +3492,27 @@ struct OutputAddress {
     api: u32,
     slot: u16,
     subslot: u16,
+    /// Output data bytes the GSDML declares.
+    length: usize,
 }
 
 impl OutputAddress {
     /// The output image as the device applies it.
     fn read_back(self, conn: &mut RpcConn) -> Result<Vec<u8>, String> {
-        conn.read_raw_api(self.api, RECORD_OUTPUT_DATA, self.slot, self.subslot, 128)
+        conn.read_raw_api(
+            self.api,
+            RECORD_OUTPUT_DATA,
+            self.slot,
+            self.subslot,
+            self.record_length(),
+        )
+    }
+
+    /// Room for the whole 0x8029 record: the data and the substitute value of
+    /// the same size, each with status bytes, plus headers. Never less than
+    /// what small images were always read with.
+    fn record_length(self) -> u32 {
+        (2 * self.length as u32 + 32).max(128)
     }
 }
 
@@ -3375,6 +3522,7 @@ impl From<&IoSlot> for OutputAddress {
             api: s.api,
             slot: s.slot,
             subslot: s.subslot,
+            length: s.output_length,
         }
     }
 }
@@ -3461,46 +3609,31 @@ enum ServeLine {
 }
 
 fn parse_serve_line(line: &str) -> Result<ServeLine, String> {
-    match json_field_str(line, "cmd") {
+    let request = parse_request(line)?;
+    match json_field_str(&request, "cmd") {
         // `quit` exists in both vocabularies. The id decides which: with one,
         // the caller expects the `bye` response that carries it back.
-        Some("quit") if json_field_u64(line, "id").is_none() => {
+        Some("quit") if json_field_u64(&request, "id").is_none() => {
             Ok(ServeLine::Control(ControlCmd::Quit))
         }
         Some("set_level" | "pulse" | "keepalive") => {
-            parse_control_cmd(line).map(ServeLine::Control)
+            parse_control_cmd(&request).map(ServeLine::Control)
         }
-        _ => parse_serve_cmd(line).map(ServeLine::Rpc),
+        _ => parse_serve_cmd(&request).map(ServeLine::Rpc),
     }
 }
 
-/// Parse one request line.
+/// Read an acyclic command out of a parsed request.
 ///
 /// `id` is required rather than optional: responses share stdout with
 /// unsolicited lines, a retried request can answer late, and count discovery
 /// asks about the same index repeatedly at different lengths. Matching on
 /// anything but a caller-chosen id is ambiguous the first time those overlap.
-/// Parse an unsigned integer field, decimal or `0x`-prefixed hex.
-fn json_field_u64(line: &str, key: &str) -> Option<u64> {
-    let rest = json_field_raw(line, key)?.trim_start();
-    let rest = rest.strip_prefix('"').unwrap_or(rest);
-    let token: &str = rest
-        .find(|c: char| !c.is_ascii_alphanumeric())
-        .map_or(rest, |end| &rest[..end]);
-    match token
-        .strip_prefix("0x")
-        .or_else(|| token.strip_prefix("0X"))
-    {
-        Some(hex) => u64::from_str_radix(hex, 16).ok(),
-        None => token.parse().ok(),
-    }
-}
-
-fn parse_serve_cmd(line: &str) -> Result<ServeCmd, String> {
-    let id = json_field_u64(line, "id").ok_or_else(|| "missing \"id\" field".to_string())?;
-    let cmd = json_field_str(line, "cmd").ok_or_else(|| "missing \"cmd\" field".to_string())?;
+fn parse_serve_cmd(request: &Request) -> Result<ServeCmd, String> {
+    let id = json_field_u64(request, "id").ok_or_else(|| "missing \"id\" field".to_string())?;
+    let cmd = json_field_str(request, "cmd").ok_or_else(|| "missing \"cmd\" field".to_string())?;
     let field_u16 = |k: &str| -> Result<u16, String> {
-        json_field_u64(line, k)
+        json_field_u64(request, k)
             .and_then(|v| u16::try_from(v).ok())
             .ok_or_else(|| format!("{cmd} needs \"{k}\" (0..=65535)"))
     };
@@ -3510,13 +3643,13 @@ fn parse_serve_cmd(line: &str) -> Result<ServeCmd, String> {
             index: field_u16("index")?,
             slot: field_u16("slot")?,
             subslot: field_u16("subslot")?,
-            len: json_field_u64(line, "len")
+            len: json_field_u64(request, "len")
                 .and_then(|v| u32::try_from(v).ok())
                 .ok_or_else(|| "read needs \"len\"".to_string())?,
         }),
         "write" => {
             let hex =
-                json_field_str(line, "hex").ok_or_else(|| "write needs \"hex\"".to_string())?;
+                json_field_str(request, "hex").ok_or_else(|| "write needs \"hex\"".to_string())?;
             Ok(ServeCmd::Write {
                 id,
                 index: field_u16("index")?,
@@ -4059,56 +4192,38 @@ enum ControlCmd {
     Quit,
 }
 
-/// Locate the raw value after `"key":` in a one-line JSON object. Minimal by
-/// design: enough for the fixed command vocabulary, not a general parser.
-fn json_field_raw<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let pat = format!("\"{key}\"");
-    let start = line.find(&pat)? + pat.len();
-    line[start..]
-        .trim_start()
-        .strip_prefix(':')
-        .map(str::trim_start)
+/// One stdin line, parsed.
+type Request = serde_json::Map<String, serde_json::Value>;
+
+/// Parse one NDJSON stdin line. The whole line has to be one JSON object: a
+/// line cut off in the middle of a number would otherwise be carried out with
+/// the digits that arrived.
+fn parse_request(line: &str) -> Result<Request, String> {
+    serde_json::from_str(line).map_err(|e| format!("not a JSON object: {e}"))
 }
 
-/// Extract a JSON string field value (no escape handling; the command
-/// vocabulary contains none).
-fn json_field_str<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let rest = json_field_raw(line, key)?.strip_prefix('"')?;
-    rest.find('"').map(|end| &rest[..end])
+fn json_field_str<'a>(request: &'a Request, key: &str) -> Option<&'a str> {
+    request.get(key)?.as_str()
 }
 
-/// Extract a JSON boolean field value.
-fn json_field_bool(line: &str, key: &str) -> Option<bool> {
-    let rest = json_field_raw(line, key)?;
-    if rest.starts_with("true") {
-        Some(true)
-    } else if rest.starts_with("false") {
-        Some(false)
-    } else {
-        None
-    }
+fn json_field_bool(request: &Request, key: &str) -> Option<bool> {
+    request.get(key)?.as_bool()
 }
 
-/// Parse one NDJSON stdin line into a command.
-/// Parse an unsigned byte field, accepting decimal or `0x`-prefixed hex.
-/// Masks read far better as hex, and a control protocol should not force the
-/// caller to convert.
-fn json_field_u8(line: &str, key: &str) -> Option<u8> {
-    // json_field_raw yields the whole remainder of the line, so take only the
-    // leading token: the value ends at the first character that cannot be part
-    // of a decimal or 0x-hex literal.
-    let rest = json_field_raw(line, key)?.trim_start();
-    let rest = rest.strip_prefix('"').unwrap_or(rest);
-    let token: &str = rest
-        .find(|c: char| !c.is_ascii_alphanumeric())
-        .map_or(rest, |end| &rest[..end]);
-    match token
-        .strip_prefix("0x")
-        .or_else(|| token.strip_prefix("0X"))
-    {
-        Some(hex) => u8::from_str_radix(hex, 16).ok(),
-        None => token.parse().ok(),
-    }
+/// An unsigned integer field: a number, or a string holding a decimal or
+/// `0x`-prefixed hex one. Masks read far better as hex, which JSON numbers
+/// cannot express, and a control protocol should not force the caller to
+/// convert.
+fn json_field_u64(request: &Request, key: &str) -> Option<u64> {
+    let value = request.get(key)?;
+    let Some(text) = value.as_str() else {
+        return value.as_u64();
+    };
+    parse_u64_maybe_hex(text).ok()
+}
+
+fn json_field_u8(request: &Request, key: &str) -> Option<u8> {
+    json_field_u64(request, key)?.try_into().ok()
 }
 
 /// Why the device did not take the `--dap-ident` it was asked for, or `None`.
@@ -4138,30 +4253,34 @@ fn parse_u8_maybe_hex(raw: &str) -> Result<u8, String> {
 
 /// clap value parser for a 32-bit number written decimal or as `0x` hex.
 fn parse_u32_maybe_hex(raw: &str) -> Result<u32, String> {
-    let raw = raw.trim();
+    let v = parse_u64_maybe_hex(raw.trim())?;
+    u32::try_from(v).map_err(|e| format!("invalid number {:?}: {e}", raw.trim()))
+}
+
+fn parse_u64_maybe_hex(raw: &str) -> Result<u64, String> {
     // from_str_radix and parse take a leading '+'; a number here has none.
     if raw.contains('+') {
         return Err(format!("invalid number {raw:?}: no sign allowed"));
     }
     match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        Some(hex) => u32::from_str_radix(hex, 16),
+        Some(hex) => u64::from_str_radix(hex, 16),
         None => raw.parse(),
     }
     .map_err(|e| format!("invalid number {raw:?}: {e}"))
 }
 
-fn parse_control_cmd(line: &str) -> Result<ControlCmd, String> {
-    let cmd = json_field_str(line, "cmd").ok_or_else(|| "missing \"cmd\" field".to_string())?;
+fn parse_control_cmd(request: &Request) -> Result<ControlCmd, String> {
+    let cmd = json_field_str(request, "cmd").ok_or_else(|| "missing \"cmd\" field".to_string())?;
     match cmd {
         "set_level" => {
-            let mask = json_field_u8(line, "mask")
+            let mask = json_field_u8(request, "mask")
                 .ok_or_else(|| "set_level needs \"mask\":<byte>".to_string())?;
-            let on = json_field_bool(line, "on")
+            let on = json_field_bool(request, "on")
                 .ok_or_else(|| "set_level needs \"on\":true|false".to_string())?;
             Ok(ControlCmd::SetLevel { mask, on })
         }
         "pulse" => {
-            let mask = json_field_u8(line, "mask")
+            let mask = json_field_u8(request, "mask")
                 .ok_or_else(|| "pulse needs \"mask\":<byte>".to_string())?;
             Ok(ControlCmd::Pulse { mask })
         }
@@ -4401,9 +4520,7 @@ fn drive_and_verify_safe_output(
                     // Only OUR commanded data counts as proof: if the device
                     // fell back to substitutes our image is not in effect, so
                     // a 0x00 read back proves nothing.
-                    if !output_substitute_active(&d)
-                        && parse_output_control_byte(&d).is_some_and(|b| b == SAFE_OUTPUT_BYTE)
-                    {
+                    if !output_substitute_active(&d) && output_record_is_safe(&d) {
                         return (true, readback);
                     }
                 }
@@ -5639,6 +5756,101 @@ mod tests {
         assert_eq!(ownership_probe_verdict(&Ok(vec![]), true), (true, true));
     }
 
+    /// A 0x8029 record of a controller-driven output with these data bytes.
+    fn output_record(data: &[u8]) -> Vec<u8> {
+        let mut record = vec![0x00, 0x16, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x01];
+        record.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        record.push(0x80);
+        record.extend_from_slice(data);
+        record.push(0x80);
+        record
+    }
+
+    #[test]
+    fn a_set_bit_behind_the_first_byte_is_not_safe() {
+        assert!(output_record_is_safe(&output_record(&[0, 0, 0])));
+        assert!(!output_record_is_safe(&output_record(&[0, 0xff])));
+        assert!(!output_record_is_safe(&output_record(&[0, 0, 1])));
+        // Data cut off by a short read proves nothing about the rest.
+        assert!(!output_record_is_safe(&output_record(&[0; 8])[..16]));
+
+        let held = Ok(output_record(&[0, 0xff]));
+        assert_eq!(ownership_probe_verdict(&held, false), (false, false));
+        let (verified, _) = drive_and_verify_safe_output(|| Ok(()), || held.clone(), 4, |_| {});
+        assert!(!verified);
+    }
+
+    #[test]
+    fn the_takeover_probe_covers_every_output_submodule() {
+        let at = |slot| OutputAddress {
+            api: 0,
+            slot,
+            subslot: 1,
+            length: 2,
+        };
+        let probe = |held: u16, tolerate| {
+            let mut seen = Vec::new();
+            let refused = probe_outputs([at(1), at(2), at(3)].into_iter(), tolerate, |a| {
+                seen.push(a.slot);
+                match a.slot {
+                    s if s == held => Ok(output_record(&[0, 1])),
+                    3 => Err(NOT_PROVIDED.into()),
+                    _ => Ok(output_record(&[0, 0])),
+                }
+            });
+            (refused.map(|a| a.slot), seen)
+        };
+        assert_eq!(probe(0, true), (None, vec![1, 2, 3]));
+        assert_eq!(probe(0, false), (Some(3), vec![1, 2, 3]));
+        assert_eq!(probe(1, true), (Some(1), vec![1]));
+        assert_eq!(probe(2, true), (Some(2), vec![1, 2]));
+    }
+
+    #[test]
+    fn the_output_record_read_has_room_for_the_whole_image() {
+        let length = |length| {
+            OutputAddress {
+                length,
+                ..Default::default()
+            }
+            .record_length()
+        };
+        assert_eq!(length(1), 128);
+        // The data item, and the substitute value repeating it.
+        assert!(length(200) as usize >= output_record(&[0; 200]).len() + 2 + 200 + 2);
+    }
+
+    #[test]
+    fn the_monitor_ends_on_a_signal_and_on_a_dead_exchange() {
+        assert_eq!(monitor_end(None, 0, false, false), None);
+        assert_eq!(monitor_end(None, 0, true, false), Some(Ok(())));
+        assert_eq!(monitor_end(None, 0, false, true), Some(Ok(())));
+        // One dead poll may be a dropout, unless it is the last one.
+        assert_eq!(monitor_end(None, 1, false, false), None);
+        assert!(matches!(monitor_end(None, 1, false, true), Some(Err(_))));
+        assert!(matches!(monitor_end(None, 2, false, false), Some(Err(_))));
+        // The device's reason wins over the state it caused.
+        assert_eq!(
+            monitor_end(Some(1), 1, true, false),
+            Some(Err(ar_abort_message(1)))
+        );
+    }
+
+    #[test]
+    fn a_signal_cuts_the_monitor_sleep_short() {
+        let _guard = PROCESS_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let started = Instant::now();
+        sleep_unless_interrupted(Duration::from_millis(60));
+        assert!(started.elapsed() >= Duration::from_millis(60));
+
+        SHUTDOWN.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        sleep_unless_interrupted(Duration::from_secs(30));
+        let took = started.elapsed();
+        SHUTDOWN.store(false, Ordering::SeqCst);
+        assert!(took < Duration::from_secs(10), "slept {took:?}");
+    }
+
     #[test]
     fn commanding_needs_a_submodule_with_outputs() {
         let slot = |slot, input_length, output_length| IoSlot {
@@ -5683,13 +5895,13 @@ mod tests {
     const OUTPUT_RECORD: &str = "0016001601000000010100018000800000010203040506070809";
 
     #[test]
-    fn parse_output_control_byte_reads_the_data_item() {
+    fn parse_output_data_reads_the_data_item() {
         let record = parse_hex(OUTPUT_RECORD).unwrap();
-        assert_eq!(parse_output_control_byte(&record), Some(0x00));
+        assert_eq!(parse_output_data(&record), Some(&[0x00][..]));
     }
 
     #[test]
-    fn parse_output_control_byte_walks_a_multi_byte_iocs() {
+    fn parse_output_data_walks_a_multi_byte_iocs() {
         // The DataItem begins after however many IOCS bytes the record
         // declares, so the control byte is at 12 + LengthIOCS, not at a fixed
         // offset. Every other fixture here declares one IOCS byte, where the
@@ -5698,16 +5910,16 @@ mod tests {
         //
         // 3-byte IOCS (0x808080), then the data byte 0xa5, then IOPS.
         let record = parse_hex("0016000d0100000003010001808080a580").unwrap();
-        assert_eq!(parse_output_control_byte(&record), Some(0xa5));
+        assert_eq!(parse_output_data(&record), Some(&[0xa5][..]));
     }
 
     #[test]
-    fn parse_output_control_byte_non_safe_image() {
+    fn parse_output_data_non_safe_image() {
         // The same record with the control byte (after the leading IOCS) set
         // to something other than the safe image.
         let mut record = parse_hex(OUTPUT_RECORD).unwrap();
         record[13] = 0x01;
-        assert_eq!(parse_output_control_byte(&record), Some(0x01));
+        assert_eq!(parse_output_data(&record), Some(&[0x01][..]));
     }
 
     #[test]
@@ -5722,34 +5934,34 @@ mod tests {
             output_substitute_active(&no_controller),
             "no controller attached => device applies substitutes"
         );
-        assert_eq!(parse_output_control_byte(&no_controller), Some(0x00));
+        assert_eq!(parse_output_data(&no_controller), Some(&[0x00][..]));
 
         // With a controller holding the AR the flag is clear, so this byte
         // IS our commanded data — the only thing
         // the safe-shutdown verify may accept as proof of the safe image.
         let ours = parse_hex(OUTPUT_RECORD).unwrap();
         assert!(!output_substitute_active(&ours));
-        assert_eq!(parse_output_control_byte(&ours), Some(0x00));
+        assert_eq!(parse_output_data(&ours), Some(&[0x00][..]));
 
         assert!(!output_substitute_active(&[]));
     }
 
     #[test]
-    fn parse_output_control_byte_rejects_bad_records() {
-        assert_eq!(parse_output_control_byte(&[]), None);
-        assert_eq!(parse_output_control_byte(&[0u8; 11]), None);
+    fn parse_output_data_rejects_bad_records() {
+        assert_eq!(parse_output_data(&[]), None);
+        assert_eq!(parse_output_data(&[0u8; 11]), None);
         // Wrong block type.
         let mut record = parse_hex(OUTPUT_RECORD).unwrap();
         record[1] = 0x15;
-        assert_eq!(parse_output_control_byte(&record), None);
+        assert_eq!(parse_output_data(&record), None);
         // Empty DataItem.
         let mut record = parse_hex(OUTPUT_RECORD).unwrap();
         record[10] = 0;
         record[11] = 0;
-        assert_eq!(parse_output_control_byte(&record), None);
+        assert_eq!(parse_output_data(&record), None);
         // Truncated before the control byte.
         let record = parse_hex(OUTPUT_RECORD).unwrap();
-        assert_eq!(parse_output_control_byte(&record[..13]), None);
+        assert_eq!(parse_output_data(&record[..13]), None);
     }
 
     #[test]
@@ -5762,49 +5974,85 @@ mod tests {
         }
     }
 
+    fn serve_cmd(line: &str) -> Result<ServeCmd, String> {
+        parse_serve_cmd(&parse_request(line)?)
+    }
+
+    fn control_cmd(line: &str) -> Result<ControlCmd, String> {
+        parse_control_cmd(&parse_request(line)?)
+    }
+
+    #[test]
+    fn a_line_that_is_not_one_whole_object_is_refused() {
+        let line = r#"{"id":1,"cmd":"write","hex":"01","slot":1,"subslot":1,"index":4660}"#;
+        assert!(parse_serve_line(line).is_ok());
+        // Cut anywhere, including inside the index.
+        for end in 0..line.len() {
+            assert!(parse_serve_line(&line[..end]).is_err(), "{}", &line[..end]);
+        }
+        assert!(parse_serve_line(&format!("{line}{line}")).is_err());
+        assert!(parse_serve_line(r#"["cmd","quit"]"#).is_err());
+        // A key is looked up in the object, not in the text of a value.
+        assert!(control_cmd(r#"{"cmd":"pulse","note":{"mask":1}}"#).is_err());
+    }
+
+    #[test]
+    fn numbers_out_of_range_are_refused() {
+        for mask in [
+            "256",
+            "-1",
+            "1.5",
+            r#""0x100""#,
+            r#""""#,
+            r#""1 ""#,
+            r#""+1""#,
+            r#""0x+1""#,
+        ] {
+            let line = format!(r#"{{"cmd":"pulse","mask":{mask}}}"#);
+            assert!(control_cmd(&line).is_err(), "{line}");
+        }
+    }
+
     #[test]
     fn parse_control_cmd_vocabulary() {
         assert_eq!(
-            parse_control_cmd("{\"cmd\":\"set_level\",\"mask\":1,\"on\":true}").unwrap(),
+            control_cmd("{\"cmd\":\"set_level\",\"mask\":1,\"on\":true}").unwrap(),
             ControlCmd::SetLevel { mask: 1, on: true }
         );
         assert_eq!(
-            parse_control_cmd("{\"cmd\":\"set_level\",\"mask\":1,\"on\":false}").unwrap(),
+            control_cmd("{\"cmd\":\"set_level\",\"mask\":1,\"on\":false}").unwrap(),
             ControlCmd::SetLevel { mask: 1, on: false }
         );
         // Masks may be written as hex, which is how anyone thinks about bits.
         assert_eq!(
-            parse_control_cmd("{\"cmd\":\"pulse\",\"mask\":\"0x04\"}").unwrap(),
+            control_cmd("{\"cmd\":\"pulse\",\"mask\":\"0x04\"}").unwrap(),
             ControlCmd::Pulse { mask: 4 }
         );
         // Field order is not significant.
         assert_eq!(
-            parse_control_cmd("{ \"on\" : true , \"mask\":2, \"cmd\" : \"set_level\" }").unwrap(),
+            control_cmd("{ \"on\" : true , \"mask\":2, \"cmd\" : \"set_level\" }").unwrap(),
             ControlCmd::SetLevel { mask: 2, on: true }
         );
         assert_eq!(
-            parse_control_cmd("{\"cmd\":\"pulse\",\"mask\":2}").unwrap(),
+            control_cmd("{\"cmd\":\"pulse\",\"mask\":2}").unwrap(),
             ControlCmd::Pulse { mask: 2 }
         );
         assert_eq!(
-            parse_control_cmd("{\"cmd\":\"keepalive\"}").unwrap(),
+            control_cmd("{\"cmd\":\"keepalive\"}").unwrap(),
             ControlCmd::Keepalive
         );
-        assert_eq!(
-            parse_control_cmd("{\"cmd\":\"quit\"}").unwrap(),
-            ControlCmd::Quit
-        );
+        assert_eq!(control_cmd("{\"cmd\":\"quit\"}").unwrap(), ControlCmd::Quit);
     }
 
     #[test]
     fn parse_control_cmd_rejects_bad_lines() {
-        assert!(parse_control_cmd("{\"cmd\":\"set_level\",\"mask\":1}").is_err());
-        assert!(parse_control_cmd("{\"cmd\":\"set_level\",\"on\":true}").is_err());
-        assert!(parse_control_cmd("{\"cmd\":\"set_level\",\"mask\":1,\"on\":1}").is_err());
-        assert!(parse_control_cmd("{\"cmd\":\"pulse\"}").is_err());
-        assert!(parse_control_cmd("{\"cmd\":\"open_sesame\"}").is_err());
-        assert!(parse_control_cmd("not json").is_err());
-        assert!(parse_control_cmd("").is_err());
+        assert!(control_cmd("{\"cmd\":\"set_level\",\"mask\":1}").is_err());
+        assert!(control_cmd("{\"cmd\":\"set_level\",\"on\":true}").is_err());
+        assert!(control_cmd("{\"cmd\":\"set_level\",\"mask\":1,\"on\":1}").is_err());
+        assert!(control_cmd("{\"cmd\":\"pulse\"}").is_err());
+        assert!(control_cmd("{\"cmd\":\"open_sesame\"}").is_err());
+        assert!(control_cmd("not json").is_err());
+        assert!(control_cmd("").is_err());
     }
 
     #[test]
@@ -6085,7 +6333,7 @@ mod tests {
     #[test]
     fn serve_parses_the_request_vocabulary() {
         assert_eq!(
-            parse_serve_cmd(r#"{"id":1,"cmd":"read","index":1234,"slot":2,"subslot":1,"len":24}"#)
+            serve_cmd(r#"{"id":1,"cmd":"read","index":1234,"slot":2,"subslot":1,"len":24}"#)
                 .unwrap(),
             ServeCmd::Read {
                 id: 1,
@@ -6097,10 +6345,8 @@ mod tests {
         );
         // Indices read far better as hex, so both forms are accepted.
         assert_eq!(
-            parse_serve_cmd(
-                r#"{"id":2,"cmd":"read","index":"0x8028","slot":1,"subslot":1,"len":128}"#
-            )
-            .unwrap(),
+            serve_cmd(r#"{"id":2,"cmd":"read","index":"0x8028","slot":1,"subslot":1,"len":128}"#)
+                .unwrap(),
             ServeCmd::Read {
                 id: 2,
                 index: 0x8028,
@@ -6110,10 +6356,8 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_serve_cmd(
-                r#"{"id":3,"cmd":"write","index":5000,"slot":2,"subslot":1,"hex":"01ff"}"#
-            )
-            .unwrap(),
+            serve_cmd(r#"{"id":3,"cmd":"write","index":5000,"slot":2,"subslot":1,"hex":"01ff"}"#)
+                .unwrap(),
             ServeCmd::Write {
                 id: 3,
                 index: 5000,
@@ -6123,11 +6367,11 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_serve_cmd(r#"{"id":4,"cmd":"ping"}"#).unwrap(),
+            serve_cmd(r#"{"id":4,"cmd":"ping"}"#).unwrap(),
             ServeCmd::Ping { id: 4 }
         );
         assert_eq!(
-            parse_serve_cmd(r#"{"id":5,"cmd":"quit"}"#).unwrap(),
+            serve_cmd(r#"{"id":5,"cmd":"quit"}"#).unwrap(),
             ServeCmd::Quit { id: 5 }
         );
     }
@@ -6137,10 +6381,8 @@ mod tests {
         // Responses share stdout with unsolicited lines and a retried request
         // can answer late, so a request without an id could not be matched to
         // its answer. Refusing beats guessing.
-        assert!(
-            parse_serve_cmd(r#"{"cmd":"read","index":1,"slot":1,"subslot":1,"len":4}"#).is_err()
-        );
-        assert!(parse_serve_cmd(r#"{"cmd":"ping"}"#).is_err());
+        assert!(serve_cmd(r#"{"cmd":"read","index":1,"slot":1,"subslot":1,"len":4}"#).is_err());
+        assert!(serve_cmd(r#"{"cmd":"ping"}"#).is_err());
     }
 
     /// The wire format, pinned byte for byte.
@@ -6714,19 +6956,15 @@ mod tests {
 
     #[test]
     fn serve_rejects_incomplete_and_malformed_requests() {
-        assert!(
-            parse_serve_cmd(r#"{"id":1,"cmd":"read","index":1,"slot":1,"subslot":1}"#).is_err()
-        );
-        assert!(
-            parse_serve_cmd(r#"{"id":1,"cmd":"write","index":1,"slot":1,"subslot":1}"#).is_err()
-        );
+        assert!(serve_cmd(r#"{"id":1,"cmd":"read","index":1,"slot":1,"subslot":1}"#).is_err());
+        assert!(serve_cmd(r#"{"id":1,"cmd":"write","index":1,"slot":1,"subslot":1}"#).is_err());
         // An index outside u16 is not a valid record index.
-        assert!(parse_serve_cmd(
-            r#"{"id":1,"cmd":"read","index":70000,"slot":1,"subslot":1,"len":4}"#
-        )
-        .is_err());
-        assert!(parse_serve_cmd(r#"{"id":1,"cmd":"open_sesame"}"#).is_err());
-        assert!(parse_serve_cmd("not json").is_err());
+        assert!(
+            serve_cmd(r#"{"id":1,"cmd":"read","index":70000,"slot":1,"subslot":1,"len":4}"#)
+                .is_err()
+        );
+        assert!(serve_cmd(r#"{"id":1,"cmd":"open_sesame"}"#).is_err());
+        assert!(serve_cmd("not json").is_err());
     }
 
     #[test]
