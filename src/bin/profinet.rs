@@ -3526,46 +3526,31 @@ enum ServeLine {
 }
 
 fn parse_serve_line(line: &str) -> Result<ServeLine, String> {
-    match json_field_str(line, "cmd") {
+    let request = parse_request(line)?;
+    match json_field_str(&request, "cmd") {
         // `quit` exists in both vocabularies. The id decides which: with one,
         // the caller expects the `bye` response that carries it back.
-        Some("quit") if json_field_u64(line, "id").is_none() => {
+        Some("quit") if json_field_u64(&request, "id").is_none() => {
             Ok(ServeLine::Control(ControlCmd::Quit))
         }
         Some("set_level" | "pulse" | "keepalive") => {
-            parse_control_cmd(line).map(ServeLine::Control)
+            parse_control_cmd(&request).map(ServeLine::Control)
         }
-        _ => parse_serve_cmd(line).map(ServeLine::Rpc),
+        _ => parse_serve_cmd(&request).map(ServeLine::Rpc),
     }
 }
 
-/// Parse one request line.
+/// Read an acyclic command out of a parsed request.
 ///
 /// `id` is required rather than optional: responses share stdout with
 /// unsolicited lines, a retried request can answer late, and count discovery
 /// asks about the same index repeatedly at different lengths. Matching on
 /// anything but a caller-chosen id is ambiguous the first time those overlap.
-/// Parse an unsigned integer field, decimal or `0x`-prefixed hex.
-fn json_field_u64(line: &str, key: &str) -> Option<u64> {
-    let rest = json_field_raw(line, key)?.trim_start();
-    let rest = rest.strip_prefix('"').unwrap_or(rest);
-    let token: &str = rest
-        .find(|c: char| !c.is_ascii_alphanumeric())
-        .map_or(rest, |end| &rest[..end]);
-    match token
-        .strip_prefix("0x")
-        .or_else(|| token.strip_prefix("0X"))
-    {
-        Some(hex) => u64::from_str_radix(hex, 16).ok(),
-        None => token.parse().ok(),
-    }
-}
-
-fn parse_serve_cmd(line: &str) -> Result<ServeCmd, String> {
-    let id = json_field_u64(line, "id").ok_or_else(|| "missing \"id\" field".to_string())?;
-    let cmd = json_field_str(line, "cmd").ok_or_else(|| "missing \"cmd\" field".to_string())?;
+fn parse_serve_cmd(request: &Request) -> Result<ServeCmd, String> {
+    let id = json_field_u64(request, "id").ok_or_else(|| "missing \"id\" field".to_string())?;
+    let cmd = json_field_str(request, "cmd").ok_or_else(|| "missing \"cmd\" field".to_string())?;
     let field_u16 = |k: &str| -> Result<u16, String> {
-        json_field_u64(line, k)
+        json_field_u64(request, k)
             .and_then(|v| u16::try_from(v).ok())
             .ok_or_else(|| format!("{cmd} needs \"{k}\" (0..=65535)"))
     };
@@ -3575,13 +3560,13 @@ fn parse_serve_cmd(line: &str) -> Result<ServeCmd, String> {
             index: field_u16("index")?,
             slot: field_u16("slot")?,
             subslot: field_u16("subslot")?,
-            len: json_field_u64(line, "len")
+            len: json_field_u64(request, "len")
                 .and_then(|v| u32::try_from(v).ok())
                 .ok_or_else(|| "read needs \"len\"".to_string())?,
         }),
         "write" => {
             let hex =
-                json_field_str(line, "hex").ok_or_else(|| "write needs \"hex\"".to_string())?;
+                json_field_str(request, "hex").ok_or_else(|| "write needs \"hex\"".to_string())?;
             Ok(ServeCmd::Write {
                 id,
                 index: field_u16("index")?,
@@ -4124,56 +4109,38 @@ enum ControlCmd {
     Quit,
 }
 
-/// Locate the raw value after `"key":` in a one-line JSON object. Minimal by
-/// design: enough for the fixed command vocabulary, not a general parser.
-fn json_field_raw<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let pat = format!("\"{key}\"");
-    let start = line.find(&pat)? + pat.len();
-    line[start..]
-        .trim_start()
-        .strip_prefix(':')
-        .map(str::trim_start)
+/// One stdin line, parsed.
+type Request = serde_json::Map<String, serde_json::Value>;
+
+/// Parse one NDJSON stdin line. The whole line has to be one JSON object: a
+/// line cut off in the middle of a number would otherwise be carried out with
+/// the digits that arrived.
+fn parse_request(line: &str) -> Result<Request, String> {
+    serde_json::from_str(line).map_err(|e| format!("not a JSON object: {e}"))
 }
 
-/// Extract a JSON string field value (no escape handling; the command
-/// vocabulary contains none).
-fn json_field_str<'a>(line: &'a str, key: &str) -> Option<&'a str> {
-    let rest = json_field_raw(line, key)?.strip_prefix('"')?;
-    rest.find('"').map(|end| &rest[..end])
+fn json_field_str<'a>(request: &'a Request, key: &str) -> Option<&'a str> {
+    request.get(key)?.as_str()
 }
 
-/// Extract a JSON boolean field value.
-fn json_field_bool(line: &str, key: &str) -> Option<bool> {
-    let rest = json_field_raw(line, key)?;
-    if rest.starts_with("true") {
-        Some(true)
-    } else if rest.starts_with("false") {
-        Some(false)
-    } else {
-        None
-    }
+fn json_field_bool(request: &Request, key: &str) -> Option<bool> {
+    request.get(key)?.as_bool()
 }
 
-/// Parse one NDJSON stdin line into a command.
-/// Parse an unsigned byte field, accepting decimal or `0x`-prefixed hex.
-/// Masks read far better as hex, and a control protocol should not force the
-/// caller to convert.
-fn json_field_u8(line: &str, key: &str) -> Option<u8> {
-    // json_field_raw yields the whole remainder of the line, so take only the
-    // leading token: the value ends at the first character that cannot be part
-    // of a decimal or 0x-hex literal.
-    let rest = json_field_raw(line, key)?.trim_start();
-    let rest = rest.strip_prefix('"').unwrap_or(rest);
-    let token: &str = rest
-        .find(|c: char| !c.is_ascii_alphanumeric())
-        .map_or(rest, |end| &rest[..end]);
-    match token
-        .strip_prefix("0x")
-        .or_else(|| token.strip_prefix("0X"))
-    {
-        Some(hex) => u8::from_str_radix(hex, 16).ok(),
-        None => token.parse().ok(),
-    }
+/// An unsigned integer field: a number, or a string holding a decimal or
+/// `0x`-prefixed hex one. Masks read far better as hex, which JSON numbers
+/// cannot express, and a control protocol should not force the caller to
+/// convert.
+fn json_field_u64(request: &Request, key: &str) -> Option<u64> {
+    let value = request.get(key)?;
+    let Some(text) = value.as_str() else {
+        return value.as_u64();
+    };
+    parse_u64_maybe_hex(text).ok()
+}
+
+fn json_field_u8(request: &Request, key: &str) -> Option<u8> {
+    json_field_u64(request, key)?.try_into().ok()
 }
 
 /// Why the device did not take the `--dap-ident` it was asked for, or `None`.
@@ -4203,30 +4170,34 @@ fn parse_u8_maybe_hex(raw: &str) -> Result<u8, String> {
 
 /// clap value parser for a 32-bit number written decimal or as `0x` hex.
 fn parse_u32_maybe_hex(raw: &str) -> Result<u32, String> {
-    let raw = raw.trim();
+    let v = parse_u64_maybe_hex(raw.trim())?;
+    u32::try_from(v).map_err(|e| format!("invalid number {:?}: {e}", raw.trim()))
+}
+
+fn parse_u64_maybe_hex(raw: &str) -> Result<u64, String> {
     // from_str_radix and parse take a leading '+'; a number here has none.
     if raw.contains('+') {
         return Err(format!("invalid number {raw:?}: no sign allowed"));
     }
     match raw.strip_prefix("0x").or_else(|| raw.strip_prefix("0X")) {
-        Some(hex) => u32::from_str_radix(hex, 16),
+        Some(hex) => u64::from_str_radix(hex, 16),
         None => raw.parse(),
     }
     .map_err(|e| format!("invalid number {raw:?}: {e}"))
 }
 
-fn parse_control_cmd(line: &str) -> Result<ControlCmd, String> {
-    let cmd = json_field_str(line, "cmd").ok_or_else(|| "missing \"cmd\" field".to_string())?;
+fn parse_control_cmd(request: &Request) -> Result<ControlCmd, String> {
+    let cmd = json_field_str(request, "cmd").ok_or_else(|| "missing \"cmd\" field".to_string())?;
     match cmd {
         "set_level" => {
-            let mask = json_field_u8(line, "mask")
+            let mask = json_field_u8(request, "mask")
                 .ok_or_else(|| "set_level needs \"mask\":<byte>".to_string())?;
-            let on = json_field_bool(line, "on")
+            let on = json_field_bool(request, "on")
                 .ok_or_else(|| "set_level needs \"on\":true|false".to_string())?;
             Ok(ControlCmd::SetLevel { mask, on })
         }
         "pulse" => {
-            let mask = json_field_u8(line, "mask")
+            let mask = json_field_u8(request, "mask")
                 .ok_or_else(|| "pulse needs \"mask\":<byte>".to_string())?;
             Ok(ControlCmd::Pulse { mask })
         }
@@ -5889,49 +5860,85 @@ mod tests {
         }
     }
 
+    fn serve_cmd(line: &str) -> Result<ServeCmd, String> {
+        parse_serve_cmd(&parse_request(line)?)
+    }
+
+    fn control_cmd(line: &str) -> Result<ControlCmd, String> {
+        parse_control_cmd(&parse_request(line)?)
+    }
+
+    #[test]
+    fn a_line_that_is_not_one_whole_object_is_refused() {
+        let line = r#"{"id":1,"cmd":"write","hex":"01","slot":1,"subslot":1,"index":4660}"#;
+        assert!(parse_serve_line(line).is_ok());
+        // Cut anywhere, including inside the index.
+        for end in 0..line.len() {
+            assert!(parse_serve_line(&line[..end]).is_err(), "{}", &line[..end]);
+        }
+        assert!(parse_serve_line(&format!("{line}{line}")).is_err());
+        assert!(parse_serve_line(r#"["cmd","quit"]"#).is_err());
+        // A key is looked up in the object, not in the text of a value.
+        assert!(control_cmd(r#"{"cmd":"pulse","note":{"mask":1}}"#).is_err());
+    }
+
+    #[test]
+    fn numbers_out_of_range_are_refused() {
+        for mask in [
+            "256",
+            "-1",
+            "1.5",
+            r#""0x100""#,
+            r#""""#,
+            r#""1 ""#,
+            r#""+1""#,
+            r#""0x+1""#,
+        ] {
+            let line = format!(r#"{{"cmd":"pulse","mask":{mask}}}"#);
+            assert!(control_cmd(&line).is_err(), "{line}");
+        }
+    }
+
     #[test]
     fn parse_control_cmd_vocabulary() {
         assert_eq!(
-            parse_control_cmd("{\"cmd\":\"set_level\",\"mask\":1,\"on\":true}").unwrap(),
+            control_cmd("{\"cmd\":\"set_level\",\"mask\":1,\"on\":true}").unwrap(),
             ControlCmd::SetLevel { mask: 1, on: true }
         );
         assert_eq!(
-            parse_control_cmd("{\"cmd\":\"set_level\",\"mask\":1,\"on\":false}").unwrap(),
+            control_cmd("{\"cmd\":\"set_level\",\"mask\":1,\"on\":false}").unwrap(),
             ControlCmd::SetLevel { mask: 1, on: false }
         );
         // Masks may be written as hex, which is how anyone thinks about bits.
         assert_eq!(
-            parse_control_cmd("{\"cmd\":\"pulse\",\"mask\":\"0x04\"}").unwrap(),
+            control_cmd("{\"cmd\":\"pulse\",\"mask\":\"0x04\"}").unwrap(),
             ControlCmd::Pulse { mask: 4 }
         );
         // Field order is not significant.
         assert_eq!(
-            parse_control_cmd("{ \"on\" : true , \"mask\":2, \"cmd\" : \"set_level\" }").unwrap(),
+            control_cmd("{ \"on\" : true , \"mask\":2, \"cmd\" : \"set_level\" }").unwrap(),
             ControlCmd::SetLevel { mask: 2, on: true }
         );
         assert_eq!(
-            parse_control_cmd("{\"cmd\":\"pulse\",\"mask\":2}").unwrap(),
+            control_cmd("{\"cmd\":\"pulse\",\"mask\":2}").unwrap(),
             ControlCmd::Pulse { mask: 2 }
         );
         assert_eq!(
-            parse_control_cmd("{\"cmd\":\"keepalive\"}").unwrap(),
+            control_cmd("{\"cmd\":\"keepalive\"}").unwrap(),
             ControlCmd::Keepalive
         );
-        assert_eq!(
-            parse_control_cmd("{\"cmd\":\"quit\"}").unwrap(),
-            ControlCmd::Quit
-        );
+        assert_eq!(control_cmd("{\"cmd\":\"quit\"}").unwrap(), ControlCmd::Quit);
     }
 
     #[test]
     fn parse_control_cmd_rejects_bad_lines() {
-        assert!(parse_control_cmd("{\"cmd\":\"set_level\",\"mask\":1}").is_err());
-        assert!(parse_control_cmd("{\"cmd\":\"set_level\",\"on\":true}").is_err());
-        assert!(parse_control_cmd("{\"cmd\":\"set_level\",\"mask\":1,\"on\":1}").is_err());
-        assert!(parse_control_cmd("{\"cmd\":\"pulse\"}").is_err());
-        assert!(parse_control_cmd("{\"cmd\":\"open_sesame\"}").is_err());
-        assert!(parse_control_cmd("not json").is_err());
-        assert!(parse_control_cmd("").is_err());
+        assert!(control_cmd("{\"cmd\":\"set_level\",\"mask\":1}").is_err());
+        assert!(control_cmd("{\"cmd\":\"set_level\",\"on\":true}").is_err());
+        assert!(control_cmd("{\"cmd\":\"set_level\",\"mask\":1,\"on\":1}").is_err());
+        assert!(control_cmd("{\"cmd\":\"pulse\"}").is_err());
+        assert!(control_cmd("{\"cmd\":\"open_sesame\"}").is_err());
+        assert!(control_cmd("not json").is_err());
+        assert!(control_cmd("").is_err());
     }
 
     #[test]
@@ -6212,7 +6219,7 @@ mod tests {
     #[test]
     fn serve_parses_the_request_vocabulary() {
         assert_eq!(
-            parse_serve_cmd(r#"{"id":1,"cmd":"read","index":1234,"slot":2,"subslot":1,"len":24}"#)
+            serve_cmd(r#"{"id":1,"cmd":"read","index":1234,"slot":2,"subslot":1,"len":24}"#)
                 .unwrap(),
             ServeCmd::Read {
                 id: 1,
@@ -6224,10 +6231,8 @@ mod tests {
         );
         // Indices read far better as hex, so both forms are accepted.
         assert_eq!(
-            parse_serve_cmd(
-                r#"{"id":2,"cmd":"read","index":"0x8028","slot":1,"subslot":1,"len":128}"#
-            )
-            .unwrap(),
+            serve_cmd(r#"{"id":2,"cmd":"read","index":"0x8028","slot":1,"subslot":1,"len":128}"#)
+                .unwrap(),
             ServeCmd::Read {
                 id: 2,
                 index: 0x8028,
@@ -6237,10 +6242,8 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_serve_cmd(
-                r#"{"id":3,"cmd":"write","index":5000,"slot":2,"subslot":1,"hex":"01ff"}"#
-            )
-            .unwrap(),
+            serve_cmd(r#"{"id":3,"cmd":"write","index":5000,"slot":2,"subslot":1,"hex":"01ff"}"#)
+                .unwrap(),
             ServeCmd::Write {
                 id: 3,
                 index: 5000,
@@ -6250,11 +6253,11 @@ mod tests {
             }
         );
         assert_eq!(
-            parse_serve_cmd(r#"{"id":4,"cmd":"ping"}"#).unwrap(),
+            serve_cmd(r#"{"id":4,"cmd":"ping"}"#).unwrap(),
             ServeCmd::Ping { id: 4 }
         );
         assert_eq!(
-            parse_serve_cmd(r#"{"id":5,"cmd":"quit"}"#).unwrap(),
+            serve_cmd(r#"{"id":5,"cmd":"quit"}"#).unwrap(),
             ServeCmd::Quit { id: 5 }
         );
     }
@@ -6264,10 +6267,8 @@ mod tests {
         // Responses share stdout with unsolicited lines and a retried request
         // can answer late, so a request without an id could not be matched to
         // its answer. Refusing beats guessing.
-        assert!(
-            parse_serve_cmd(r#"{"cmd":"read","index":1,"slot":1,"subslot":1,"len":4}"#).is_err()
-        );
-        assert!(parse_serve_cmd(r#"{"cmd":"ping"}"#).is_err());
+        assert!(serve_cmd(r#"{"cmd":"read","index":1,"slot":1,"subslot":1,"len":4}"#).is_err());
+        assert!(serve_cmd(r#"{"cmd":"ping"}"#).is_err());
     }
 
     /// The wire format, pinned byte for byte.
@@ -6841,19 +6842,15 @@ mod tests {
 
     #[test]
     fn serve_rejects_incomplete_and_malformed_requests() {
-        assert!(
-            parse_serve_cmd(r#"{"id":1,"cmd":"read","index":1,"slot":1,"subslot":1}"#).is_err()
-        );
-        assert!(
-            parse_serve_cmd(r#"{"id":1,"cmd":"write","index":1,"slot":1,"subslot":1}"#).is_err()
-        );
+        assert!(serve_cmd(r#"{"id":1,"cmd":"read","index":1,"slot":1,"subslot":1}"#).is_err());
+        assert!(serve_cmd(r#"{"id":1,"cmd":"write","index":1,"slot":1,"subslot":1}"#).is_err());
         // An index outside u16 is not a valid record index.
-        assert!(parse_serve_cmd(
-            r#"{"id":1,"cmd":"read","index":70000,"slot":1,"subslot":1,"len":4}"#
-        )
-        .is_err());
-        assert!(parse_serve_cmd(r#"{"id":1,"cmd":"open_sesame"}"#).is_err());
-        assert!(parse_serve_cmd("not json").is_err());
+        assert!(
+            serve_cmd(r#"{"id":1,"cmd":"read","index":70000,"slot":1,"subslot":1,"len":4}"#)
+                .is_err()
+        );
+        assert!(serve_cmd(r#"{"id":1,"cmd":"open_sesame"}"#).is_err());
+        assert!(serve_cmd("not json").is_err());
     }
 
     #[test]
