@@ -54,6 +54,8 @@ static SHUTDOWN: AtomicBool = AtomicBool::new(false);
 /// output image it received, so an ungated hard exit could leave a commanded
 /// bit set with nothing driving it back.
 static SAFE_TO_HARD_EXIT: AtomicBool = AtomicBool::new(false);
+/// Signals closer to the first one than this are taken for duplicates of it.
+const REPEAT_SIGNAL_AFTER: Duration = Duration::from_secs(1);
 const APP_READY_TIMEOUT: Duration = Duration::from_secs(15);
 /// profinet-py hardcodes the CMInitiatorStationName "tp". Match it rather
 /// than inventing one: that is the value this port has been proven
@@ -357,6 +359,9 @@ enum Command {
     },
 
     /// Monitor cyclic IO using GSDML.
+    ///
+    /// Ctrl+C, SIGTERM and SIGHUP end it in an orderly way, also under
+    /// `nohup`. It fails when the cyclic exchange stays down.
     Cyclic {
         /// Station name (e.g. my-device).
         #[arg(value_name = "NAME")]
@@ -1333,6 +1338,11 @@ fn cmd_cyclic(
     validate_cycle_ms(cycle_ms)?;
     let cm_mac = pcap::get_mac(iface)?;
 
+    // So that Ctrl+C or a kill ends in STOP frames and a Release. Only zeros
+    // are ever sent here, so a second signal may exit the process.
+    SAFE_TO_HARD_EXIT.store(true, Ordering::SeqCst);
+    install_shutdown_handler()?;
+
     // Step 1: resolve device via DCP.
     let dev = resolve_device(iface, target, timeout)?;
     let cm_ip = source_address(iface, dev.ip)?;
@@ -1407,6 +1417,7 @@ fn cmd_cyclic(
     // to process the Release before rebinding (cli.py sleeps 0.5s).
     conn.release();
     thread::sleep(Duration::from_millis(500));
+    refuse_if_interrupted()?;
 
     let send_clock_factor: u16 = 32;
     let reduction_ratio = cycle_ms;
@@ -1473,6 +1484,24 @@ fn cmd_cyclic(
             println!("  slot {slot}/{subslot}: IOPS GOOD (0x{iops:02X})");
         }
     });
+    // A persistent error repeats every cycle; say it once.
+    let last_error = Mutex::new(String::new());
+    cyclic.on_error(move |msg| {
+        let mut last = last_error.lock().unwrap_or_else(PoisonError::into_inner);
+        if *last != msg {
+            println!("  error: {msg}");
+            *last = msg.to_string();
+        }
+    });
+    cyclic.on_state_change(|from, to| {
+        if [from, to].contains(&CyclicState::Fault) {
+            println!("  cyclic exchange: {from} -> {to}");
+        }
+    });
+    if let Err(e) = refuse_if_interrupted() {
+        conn.release();
+        return Err(e);
+    }
     cyclic.start()?;
 
     let _alarms = match result.device_alarm_ref {
@@ -1508,7 +1537,10 @@ fn cmd_cyclic(
     // leaving the device to wait out its data-hold timer.
     if let Err(e) = conn.prm_end().and_then(|_| {
         conn.application_ready_unless(APP_READY_TIMEOUT, || {
-            cyclic.abort_status().map(ar_abort_message)
+            cyclic
+                .abort_status()
+                .map(ar_abort_message)
+                .or_else(|| refuse_if_interrupted().err())
         })
     }) {
         cyclic.stop();
@@ -1526,15 +1558,21 @@ fn cmd_cyclic(
 
     println!("\nRunning (Ctrl+C to stop)");
     let start = Instant::now();
-    loop {
-        thread::sleep(Duration::from_secs(1));
+    let mut dead_polls = 0;
+    let ended = loop {
+        sleep_unless_interrupted(Duration::from_secs(1));
         let elapsed = start.elapsed().as_secs_f64();
-        if let Some(status) = cyclic.abort_status() {
-            cyclic.stop();
-            return Err(ar_abort_message(status));
-        }
-        if duration > 0 && elapsed >= duration as f64 {
-            break;
+        dead_polls = match cyclic_abort_reason(cyclic.state(), false) {
+            Some(_) => dead_polls + 1,
+            None => 0,
+        };
+        if let Some(ended) = monitor_end(
+            cyclic.abort_status(),
+            dead_polls,
+            SHUTDOWN.load(Ordering::SeqCst),
+            duration > 0 && elapsed >= duration as f64,
+        ) {
+            break ended;
         }
         let parts: Vec<String> = input_slots
             .iter()
@@ -1560,8 +1598,11 @@ fn cmd_cyclic(
             stats.frames_sent,
             stats.frames_received
         );
-    }
+    };
 
+    if SHUTDOWN.load(Ordering::SeqCst) {
+        println!("\nEnded by a signal.");
+    }
     cyclic.stop();
     let stats = cyclic.stats();
     println!(
@@ -1569,7 +1610,7 @@ fn cmd_cyclic(
         stats.frames_sent, stats.frames_received, stats.frames_missed
     );
     conn.release();
-    Ok(0)
+    ended.map(|()| 0)
 }
 
 // ---------------------------------------------------------------------------
@@ -1673,14 +1714,49 @@ fn cyclic_abort_reason(state: CyclicState, ever_faulted: bool) -> Option<&'stati
     }
 }
 
-/// Error out of the `serve` startup once a termination signal arrived. The
-/// command loop is not running yet, so without this the signal would only be
-/// seen after the takeover it was meant to prevent.
+/// Error out of a startup (`serve` or `cyclic`) once a termination signal
+/// arrived. Their loops are not running yet, so without this the signal would
+/// only be seen after the takeover it was meant to prevent.
 fn refuse_if_interrupted() -> Result<(), String> {
     if SHUTDOWN.load(Ordering::SeqCst) {
         return Err("interrupted by a signal during startup".to_string());
     }
     Ok(())
+}
+
+/// Sleep for `period`, in slices short enough for a termination signal to end
+/// it early.
+fn sleep_unless_interrupted(period: Duration) {
+    let until = Instant::now() + period;
+    while !SHUTDOWN.load(Ordering::SeqCst) {
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        thread::sleep(left.min(Duration::from_millis(50)));
+    }
+}
+
+/// Whether the `cyclic` monitor ends now, and how: `Ok` for a requested end,
+/// `Err` when the exchange is gone. `dead_polls` counts the polls in a row
+/// that found it in FAULT or STOPPED. One is not enough to give up: the link
+/// may recover, and this command drives nothing that a fault endangers.
+fn monitor_end(
+    abort_status: Option<u32>,
+    dead_polls: u32,
+    interrupted: bool,
+    time_is_up: bool,
+) -> Option<Result<(), String>> {
+    if let Some(status) = abort_status {
+        return Some(Err(ar_abort_message(status)));
+    }
+    if interrupted {
+        return Some(Ok(()));
+    }
+    if dead_polls >= 2 || (time_is_up && dead_polls > 0) {
+        return Some(Err("the cyclic exchange is down".to_string()));
+    }
+    time_is_up.then_some(Ok(()))
 }
 
 /// Install the termination handler that raises [`SHUTDOWN`]. With the ctrlc
@@ -1689,12 +1765,19 @@ fn refuse_if_interrupted() -> Result<(), String> {
 /// shutdown instead of killing the process outright and stranding a
 /// held output bit.
 ///
+/// A signal counts as a second one only after [`REPEAT_SIGNAL_AFTER`]: a
+/// supervisor may deliver one request to the process and to its group, and the
+/// duplicate must not cut the shutdown short that the first one started.
+///
 /// A second signal force-exits for the case where the loop is stuck before
 /// its next poll — but only once [`SAFE_TO_HARD_EXIT`] says the output
 /// cannot be left driven (see [`should_hard_exit`]).
 fn install_shutdown_handler() -> Result<(), String> {
     ctrlc::set_handler(|| {
-        let again = SHUTDOWN.swap(true, Ordering::SeqCst);
+        static FIRST: OnceLock<Instant> = OnceLock::new();
+        let first = *FIRST.get_or_init(Instant::now);
+        SHUTDOWN.store(true, Ordering::SeqCst);
+        let again = first.elapsed() >= REPEAT_SIGNAL_AFTER;
         if should_hard_exit(again, SAFE_TO_HARD_EXIT.load(Ordering::SeqCst)) {
             exit(130);
         }
@@ -5735,6 +5818,37 @@ mod tests {
         assert_eq!(length(1), 128);
         // The data item, and the substitute value repeating it.
         assert!(length(200) as usize >= output_record(&[0; 200]).len() + 2 + 200 + 2);
+    }
+
+    #[test]
+    fn the_monitor_ends_on_a_signal_and_on_a_dead_exchange() {
+        assert_eq!(monitor_end(None, 0, false, false), None);
+        assert_eq!(monitor_end(None, 0, true, false), Some(Ok(())));
+        assert_eq!(monitor_end(None, 0, false, true), Some(Ok(())));
+        // One dead poll may be a dropout, unless it is the last one.
+        assert_eq!(monitor_end(None, 1, false, false), None);
+        assert!(matches!(monitor_end(None, 1, false, true), Some(Err(_))));
+        assert!(matches!(monitor_end(None, 2, false, false), Some(Err(_))));
+        // The device's reason wins over the state it caused.
+        assert_eq!(
+            monitor_end(Some(1), 1, true, false),
+            Some(Err(ar_abort_message(1)))
+        );
+    }
+
+    #[test]
+    fn a_signal_cuts_the_monitor_sleep_short() {
+        let _guard = PROCESS_STATE.lock().unwrap_or_else(|e| e.into_inner());
+        let started = Instant::now();
+        sleep_unless_interrupted(Duration::from_millis(60));
+        assert!(started.elapsed() >= Duration::from_millis(60));
+
+        SHUTDOWN.store(true, Ordering::SeqCst);
+        let started = Instant::now();
+        sleep_unless_interrupted(Duration::from_secs(30));
+        let took = started.elapsed();
+        SHUTDOWN.store(false, Ordering::SeqCst);
+        assert!(took < Duration::from_secs(10), "slept {took:?}");
     }
 
     #[test]
